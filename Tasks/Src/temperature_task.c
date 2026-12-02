@@ -9,7 +9,7 @@
 #include "Board.h"
 #include "ntc.h"
 
-#define TEMPERATURE_OUTPUT_SIZE    80U
+#define TEMPERATURE_OUTPUT_SIZE    144U
 #define TEMPERATURE_PERIOD_S       1U
 
 static bool temperature_send(UART_Handle uart, const char *text)
@@ -24,6 +24,7 @@ void *temperature_task(void *arg)
     UART_Handle uart;
     UART_Params params;
     ntc_status_t status;
+    ntc_sample_stats_t stats;
     int32_t temperature;
     uint32_t magnitude;
     char output[TEMPERATURE_OUTPUT_SIZE];
@@ -61,15 +62,20 @@ void *temperature_task(void *arg)
 
     while (1)
     {
-        status = ntc_read(&temperature);
+        status = ntc_read_with_stats(&temperature, &stats);
         if (status == NTC_OK)
         {
             magnitude = (uint32_t)(temperature < 0 ? -temperature : temperature);
             length = snprintf(output, sizeof(output),
-                "NTC temperature=%s%lu.%02lu C\r\n",
+                "NTC temperature=%s%lu.%02lu C\r\n"
+                "NTC adc: vdds_uv=%lu node_uv=%lu vdds_raw=%u..%u node_raw=%u..%u\r\n",
                 temperature < 0 ? "-" : "",
                 (unsigned long)(magnitude / 100U),
-                (unsigned long)(magnitude % 100U));
+                (unsigned long)(magnitude % 100U),
+                (unsigned long)stats.supply_uv,
+                (unsigned long)stats.node_uv,
+                (unsigned int)stats.supply_raw_min, (unsigned int)stats.supply_raw_max,
+                (unsigned int)stats.node_raw_min, (unsigned int)stats.node_raw_max);
         }
         else
         {

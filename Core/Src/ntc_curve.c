@@ -1,9 +1,11 @@
+#include <math.h>
 #include <stddef.h>
 
 #include "ntc_curve.h"
 
 #define NTC_TABLE_MIN_C     (-40.0f)
 #define NTC_TABLE_STEP_C    5.0f
+#define NTC_KELVIN_OFFSET   273.15f
 
 /* 10kΩ/B25/50=3950 阻温表，-40～140℃，间隔 5℃，单位 Ω。 */
 static const float ntc_resistance_ohm[] = {
@@ -19,7 +21,9 @@ bool ntc_curve_temperature(float resistance_ohm, int32_t *temperature_centi_c)
 {
     const size_t count = sizeof(ntc_resistance_ohm) / sizeof(ntc_resistance_ohm[0]);
     size_t i;
+    float cold_k;
     float fraction;
+    float inverse_k;
     float temperature;
 
     if (temperature_centi_c == NULL ||
@@ -33,10 +37,13 @@ bool ntc_curve_temperature(float resistance_ohm, int32_t *temperature_centi_c)
     {
         if (resistance_ohm >= ntc_resistance_ohm[i])
         {
-            fraction = (ntc_resistance_ohm[i - 1U] - resistance_ohm) /
-                       (ntc_resistance_ohm[i - 1U] - ntc_resistance_ohm[i]);
-            temperature = (NTC_TABLE_MIN_C + NTC_TABLE_STEP_C *
-                          ((float)(i - 1U) + fraction)) * 100.0f;
+            /* 每段采用两端阻值确定的局部 Beta，在 ln(R) 与 1/T 之间插值。 */
+            cold_k = NTC_KELVIN_OFFSET + NTC_TABLE_MIN_C + NTC_TABLE_STEP_C * (float)(i - 1U);
+            fraction = logf(resistance_ohm / ntc_resistance_ohm[i - 1U]) /
+                       logf(ntc_resistance_ohm[i] / ntc_resistance_ohm[i - 1U]);
+            inverse_k = 1.0f / cold_k;
+            inverse_k += fraction * (1.0f / (cold_k + NTC_TABLE_STEP_C) - inverse_k);
+            temperature = (1.0f / inverse_k - NTC_KELVIN_OFFSET) * 100.0f;
             *temperature_centi_c = (int32_t)(temperature +
                                            (temperature < 0.0f ? -0.5f : 0.5f));
             return true;

@@ -9,6 +9,9 @@
 #include <ti/drivers/ADC.h>
 #include <ti/drivers/PIN.h>
 
+#define TEST_SUPPLY_FIRST_RAW  3000U
+#define TEST_NODE_FIRST_RAW    1400U
+
 static struct ADC_Config adc_handles[] = {{Board_ADC_NTC}, {Board_ADC_VDDS}};
 static unsigned int adc_open_count;
 static unsigned int adc_close_count;
@@ -91,7 +94,8 @@ int_fast16_t ADC_convert(ADC_Handle handle, uint16_t *value)
             return supply_convert_status;
         }
         supply_convert_count++;
-        *value = 1U;
+        *value = sequence_length == 0U ? 1U :
+                 (uint16_t)(TEST_SUPPLY_FIRST_RAW + supply_convert_count - 1U);
         return ADC_STATUS_SUCCESS;
     }
 
@@ -100,7 +104,8 @@ int_fast16_t ADC_convert(ADC_Handle handle, uint16_t *value)
         return ntc_convert_status;
     }
     ntc_convert_count++;
-    *value = 2U;
+    *value = sequence_length == 0U ? 2U :
+             (uint16_t)(TEST_NODE_FIRST_RAW + ntc_convert_count - 1U);
     return ADC_STATUS_SUCCESS;
 }
 
@@ -108,11 +113,12 @@ uint32_t ADC_convertRawToMicroVolts(ADC_Handle handle, uint16_t value)
 {
     if (sequence_length != 0U)
     {
-        if (handle->id == Board_ADC_VDDS)
-        {
-            return supply_uv_sequence[supply_convert_count - 1U];
-        }
-        return ntc_uv_sequence[ntc_convert_count - 1U];
+        const bool is_supply = handle->id == Board_ADC_VDDS;
+        const unsigned int first_raw = is_supply ? TEST_SUPPLY_FIRST_RAW : TEST_NODE_FIRST_RAW;
+        const unsigned int index = value - first_raw;
+
+        require(index < sequence_length, "unexpected raw code for channel calibration");
+        return is_supply ? supply_uv_sequence[index] : ntc_uv_sequence[index];
     }
 
     return value == 1U ? supply_uv : ntc_uv;
@@ -195,12 +201,14 @@ static void test_normal(void)
 
 static void test_average(void)
 {
+    const unsigned int sample_count = 32U;
+    ntc_sample_stats_t stats;
     int32_t actual = INT32_MIN;
     unsigned int i;
 
     reset_mock();
     require(ntc_init(), "averaging initialization failed");
-    sequence_length = 32U;
+    sequence_length = sample_count;
     for (i = 0U; i < sequence_length / 2U; i++)
     {
         supply_uv_sequence[i] = 3200000U;
@@ -212,11 +220,28 @@ static void test_average(void)
         ntc_uv_sequence[i] = 1800000U;
     }
 
-    require(ntc_read(&actual) == NTC_OK && actual == 2500,
+    require(ntc_read_with_stats(&actual, &stats) == NTC_OK && actual == 2500,
             "paired ADC averaging did not preserve the expected divider result");
     require(supply_convert_count == sequence_length &&
             ntc_convert_count == sequence_length,
             "paired ADC averaging did not perform 32 conversions per channel");
+    require(stats.supply_uv == 3300000U && stats.node_uv == 1650000U,
+            "diagnostics did not report both channel averages");
+    require(stats.supply_raw_min == TEST_SUPPLY_FIRST_RAW &&
+            stats.supply_raw_max == TEST_SUPPLY_FIRST_RAW + sample_count - 1U &&
+            stats.node_raw_min == TEST_NODE_FIRST_RAW &&
+            stats.node_raw_max == TEST_NODE_FIRST_RAW + sample_count - 1U,
+            "diagnostics did not report both raw sample ranges");
+
+    sequence_length = 0U;
+    ntc_convert_status = -1;
+    require(ntc_read_with_stats(&actual, &stats) == NTC_ERROR_ADC && actual == 2500 &&
+            stats.supply_uv == 3300000U && stats.node_uv == 1650000U &&
+            stats.supply_raw_min == TEST_SUPPLY_FIRST_RAW &&
+            stats.supply_raw_max == TEST_SUPPLY_FIRST_RAW + sample_count - 1U &&
+            stats.node_raw_min == TEST_NODE_FIRST_RAW &&
+            stats.node_raw_max == TEST_NODE_FIRST_RAW + sample_count - 1U,
+            "failed ADC batch changed the last successful outputs");
 }
 
 static void test_ntc_open_failure(void)

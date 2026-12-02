@@ -11,6 +11,13 @@
 #define NTC_RAIL_MARGIN_UV   10000U
 #define NTC_SAMPLE_COUNT     32U
 
+typedef struct
+{
+    uint64_t sum_uv;
+    uint16_t raw_min;
+    uint16_t raw_max;
+} ntc_adc_samples_t;
+
 static ADC_Handle ntc_adc;
 static ADC_Handle ntc_supply_adc;
 static PIN_State ntc_pin_state;
@@ -22,7 +29,7 @@ static const PIN_Config ntc_pin_table[] = {
     PIN_TERMINATE
 };
 
-static bool ntc_read_voltage(ADC_Handle adc, uint32_t *voltage_uv)
+static bool ntc_sample_voltage(ADC_Handle adc, ntc_adc_samples_t *samples)
 {
     uint16_t raw;
 
@@ -31,7 +38,15 @@ static bool ntc_read_voltage(ADC_Handle adc, uint32_t *voltage_uv)
         return false;
     }
 
-    *voltage_uv = ADC_convertRawToMicroVolts(adc, raw);
+    samples->sum_uv += ADC_convertRawToMicroVolts(adc, raw);
+    if (raw < samples->raw_min)
+    {
+        samples->raw_min = raw;
+    }
+    if (raw > samples->raw_max)
+    {
+        samples->raw_max = raw;
+    }
     return true;
 }
 
@@ -75,8 +90,13 @@ bool ntc_init(void)
 
 ntc_status_t ntc_read(int32_t *temperature_centi_c)
 {
-    uint64_t supply_uv_sum = 0U;
-    uint64_t adc_uv_sum = 0U;
+    return ntc_read_with_stats(temperature_centi_c, NULL);
+}
+
+ntc_status_t ntc_read_with_stats(int32_t *temperature_centi_c, ntc_sample_stats_t *stats)
+{
+    ntc_adc_samples_t supply_samples = {.raw_min = UINT16_MAX};
+    ntc_adc_samples_t node_samples = {.raw_min = UINT16_MAX};
     uint32_t supply_uv;
     uint32_t adc_uv;
     uint32_t sample;
@@ -95,18 +115,15 @@ ntc_status_t ntc_read(int32_t *temperature_centi_c)
     /* VDDS 与 3V3-433 经磁珠相连，两路均用固定参考和工厂校准。 */
     for (sample = 0U; sample < NTC_SAMPLE_COUNT; sample++)
     {
-        if (!ntc_read_voltage(ntc_supply_adc, &supply_uv) ||
-            !ntc_read_voltage(ntc_adc, &adc_uv))
+        if (!ntc_sample_voltage(ntc_supply_adc, &supply_samples) ||
+            !ntc_sample_voltage(ntc_adc, &node_samples))
         {
             return NTC_ERROR_ADC;
         }
-
-        supply_uv_sum += supply_uv;
-        adc_uv_sum += adc_uv;
     }
 
-    supply_uv = (uint32_t)(supply_uv_sum / NTC_SAMPLE_COUNT);
-    adc_uv = (uint32_t)(adc_uv_sum / NTC_SAMPLE_COUNT);
+    supply_uv = (uint32_t)(supply_samples.sum_uv / NTC_SAMPLE_COUNT);
+    adc_uv = (uint32_t)(node_samples.sum_uv / NTC_SAMPLE_COUNT);
 
     if (supply_uv <= 2U * NTC_RAIL_MARGIN_UV ||
         adc_uv <= NTC_RAIL_MARGIN_UV || adc_uv >= supply_uv ||
@@ -119,6 +136,16 @@ ntc_status_t ntc_read(int32_t *temperature_centi_c)
     if (!ntc_curve_temperature(resistance_ohm, temperature_centi_c))
     {
         return NTC_ERROR_RANGE;
+    }
+
+    if (stats != NULL)
+    {
+        stats->supply_uv = supply_uv;
+        stats->node_uv = adc_uv;
+        stats->supply_raw_min = supply_samples.raw_min;
+        stats->supply_raw_max = supply_samples.raw_max;
+        stats->node_raw_min = node_samples.raw_min;
+        stats->node_raw_max = node_samples.raw_max;
     }
 
     return NTC_OK;

@@ -38,8 +38,7 @@ static void test_tabulated_points_and_monotonicity(void)
 
         require(ntc_curve_temperature(resistance_ohm[i], &actual),
                 "tabulated resistance was rejected");
-        require(abs(actual - expected) <= 1,
-                "tabulated resistance temperature differs by more than 0.01C");
+        require(actual == expected, "tabulated resistance temperature is incorrect");
         require(actual > previous,
                 "temperature is not strictly monotonic as resistance decreases");
         previous = actual;
@@ -48,22 +47,31 @@ static void test_tabulated_points_and_monotonicity(void)
 
 static void test_interpolation(void)
 {
-    int32_t actual;
+    size_t i;
 
-    actual = INT32_MIN;
-    require(ntc_curve_temperature((40450.5f + 31770.0f) / 2.0f, &actual),
-            "negative near-zero midpoint was rejected");
-    require(actual == -250, "negative near-zero midpoint interpolation is incorrect");
+    /* 用分段 Beta 模型正向生成阻值，检查每个区间内的 0.01℃ 温点。 */
+    for (i = 1U; i < ARRAY_COUNT(resistance_ohm); i++)
+    {
+        const int32_t start_centi_c = (-40 + (int32_t)(i - 1U) * 5) * 100;
+        const double start_k = start_centi_c / 100.0 + 273.15;
+        const double end_k = start_k + 5.0;
+        const double start_ohm = resistance_ohm[i - 1U];
+        const double end_ohm = resistance_ohm[i];
+        const double beta = log(start_ohm / end_ohm) / (1.0 / start_k - 1.0 / end_k);
+        int32_t offset;
 
-    actual = INT32_MIN;
-    require(ntc_curve_temperature((31770.0f + 24935.0f) / 2.0f, &actual),
-            "positive near-zero midpoint was rejected");
-    require(actual == 250, "positive near-zero midpoint interpolation is incorrect");
+        for (offset = 1; offset < 500; offset++)
+        {
+            const double temperature_k = start_k + offset / 100.0;
+            const double resistance = start_ohm * exp(beta * (1.0 / temperature_k - 1.0 / start_k));
+            int32_t actual = INT32_MIN;
 
-    actual = INT32_MIN;
-    require(ntc_curve_temperature((277225.1f + 211512.9f) / 2.0f, &actual),
-            "cold interval midpoint was rejected");
-    require(actual == -3750, "cold interval midpoint interpolation is incorrect");
+            require(ntc_curve_temperature((float)resistance, &actual),
+                    "in-range model resistance was rejected");
+            require(actual == start_centi_c + offset,
+                    "interpolation did not recover the model temperature");
+        }
+    }
 }
 
 static void test_boundaries_and_invalid_inputs(void)
@@ -97,11 +105,22 @@ static void test_boundaries_and_invalid_inputs(void)
             "null output pointer must fail");
 }
 
+static void test_adjacent_resistances_are_monotonic(void)
+{
+    int32_t warmer;
+    int32_t colder;
+
+    require(ntc_curve_temperature(276994.96875f, &warmer) &&
+            ntc_curve_temperature(276995.0f, &colder) && colder <= warmer,
+            "increasing resistance caused a centidegree increase");
+}
+
 int main(void)
 {
     test_tabulated_points_and_monotonicity();
     test_interpolation();
     test_boundaries_and_invalid_inputs();
+    test_adjacent_resistances_are_monotonic();
     (void)puts("ntc_curve_test: PASS");
     return EXIT_SUCCESS;
 }

@@ -13,8 +13,20 @@ typedef enum
     NTC_ERROR_RANGE
 } ntc_status_t;
 
+typedef struct
+{
+    uint32_t supply_uv;
+    uint32_t node_uv;
+    uint16_t supply_raw_min;
+    uint16_t supply_raw_max;
+    uint16_t node_raw_min;
+    uint16_t node_raw_max;
+} ntc_sample_stats_t;
+
 /* 调用前完成 Board_init()，由单个任务持有 NTC 采样资源。 */
 bool ntc_init(void);
 ntc_status_t ntc_read(int32_t *temperature_centi_c);
+/* 可选返回同批采样的平均电压和原始码范围，失败时不更新输出。 */
+ntc_status_t ntc_read_with_stats(int32_t *temperature_centi_c, ntc_sample_stats_t *stats);
 
 #endif /* NTC_H */
