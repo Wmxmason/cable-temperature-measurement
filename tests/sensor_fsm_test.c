@@ -135,8 +135,9 @@ static void test_scenario1_power_gating(void)
     check(sensor_fsm_step(&fsm, now, 4500000U, &act), "s1 threshold step");
     check(act.type == SENSOR_ACT_SNIFF_BCN, "s1 starts sniffing at 4.5 V");
     check(act.channel == 0U, "s1 starts on ch 0");
-    check(act.rx_window_ms == SENSOR_SNIFF_WIN_QUARTER_MS,
-          "s1 uses 250 ms sniff window");
+    check(act.rx_window_ms ==
+          (uint16_t)(SENSOR_SNIFF_WIN_QUARTER_MS + SENSOR_SNIFF_OVERLAP_MS),
+          "s1 uses 265 ms overlapped sniff window");
     check(sensor_fsm_get_state(&fsm) == SENSOR_FSM_SCAN_BCN,
           "s1 transitions to SCAN_BCN");
 }
@@ -165,7 +166,9 @@ static void check_segmented_tiling(uint16_t win_ms, uint8_t segs_per_ch)
             check(sensor_fsm_step(&fsm, now, 4600000U, &act), "tiling step");
             check(act.type == SENSOR_ACT_SNIFF_BCN, "tiling sniff action");
             check(act.channel == ch, "tiling channel index");
-            check(act.rx_window_ms == win_ms, "tiling window ms");
+            check(act.rx_window_ms ==
+                  (uint16_t)(win_ms + SENSOR_SNIFF_OVERLAP_MS),
+                  "tiling overlapped window ms");
             check(act.wake_rat_tick == now, "tiling wake_rat_tick");
 
             phase_ms = (TIME_ELAPSED(now, t0) / SENSOR_RAT_TICKS_PER_MS) %
@@ -868,6 +871,407 @@ static void test_scenario6_wrap_seq12_and_brownout(void)
     check(saw_4095 && saw_0_after_4095, "s6 seq12 wrapped 4095 -> 0");
 }
 
+static void test_regression_rejoin_flag(void)
+{
+    sensor_fsm_config_t cfg;
+    sensor_fsm_t fsm;
+    sensor_fsm_action_t act;
+    proto_join_req_t req;
+    proto_join_rsp_t rsp;
+    proto_s_ack_t ack;
+    uint32_t now = 100000U;
+    uint8_t round_idx;
+
+    sensor_fsm_config_init(&cfg, 0x6001U);
+    check(sensor_fsm_init(&fsm, &cfg, now), "reg rejoin init");
+
+    /* 首次冷启动入网：JOIN_REQ.is_rejoin 必须为 false。 */
+    enter_joining_single_bcn(&fsm, &now, 1U);
+    check(sensor_fsm_step(&fsm, now, 4700000U, &act), "reg rejoin cold tx");
+    check(act.type == SENSOR_ACT_TX_JOIN_REQ, "reg rejoin cold action");
+    check(proto_decode_join_req(act.tx_buf, act.tx_len, &req),
+          "reg rejoin cold decode");
+    check(!req.is_rejoin, "reg rejoin cold has is_rejoin=false");
+
+    (void)memset(&rsp, 0, sizeof(rsp));
+    rsp.accepted = true;
+    rsp.area_id = 1U;
+    rsp.sensor_id = 0x6001U;
+    rsp.slot_id = 2U;
+    rsp.sf_nom = proto_local_sf_nom(1U, 2U);
+    rsp.local_ch = proto_local_channel(1U);
+    rsp.phase_err_ticks = 0;
+    check(sensor_fsm_on_join_rsp(&fsm, &rsp, now + 4000U),
+          "reg rejoin cold accepted");
+    check(!fsm.rejoin_pending, "reg rejoin cleared after cold accept");
+
+    /* 收到 S_ACK(rejoin_req=true) 后重入网：is_rejoin 必须为 true。 */
+    now = fsm.next_wake_tick;
+    check(sensor_fsm_step(&fsm, now, 3600000U, &act), "reg rejoin l1 step");
+    (void)memset(&ack, 0, sizeof(ack));
+    ack.slot_id = 2U;
+    ack.echo_seq_low = (uint8_t)(fsm.seq12 & 0xFFU);
+    ack.rejoin_req = true;
+    check(sensor_fsm_on_s_ack(&fsm, &ack, now + 4000U),
+          "reg rejoin s_ack accepted");
+    check(fsm.rejoin_pending, "reg rejoin pending after rejoin_req");
+    check(!fsm.best_bcn.valid, "reg rejoin clears best_bcn");
+
+    now = fsm.next_wake_tick;
+    enter_joining_single_bcn(&fsm, &now, 1U);
+    check(sensor_fsm_step(&fsm, now, 4700000U, &act), "reg rejoin req tx");
+    check(act.type == SENSOR_ACT_TX_JOIN_REQ, "reg rejoin req action");
+    check(proto_decode_join_req(act.tx_buf, act.tx_len, &req),
+          "reg rejoin req decode");
+    check(req.is_rejoin, "reg rejoin after rejoin_req has is_rejoin=true");
+
+    check(sensor_fsm_on_join_rsp(&fsm, &rsp, now + 4000U),
+          "reg rejoin accepted");
+    check(!fsm.rejoin_pending, "reg rejoin cleared after accept");
+
+    /* 连续 3 轮失联后重入网：is_rejoin 必须为 true。 */
+    now = fsm.next_wake_tick;
+    for (round_idx = 0U; round_idx < SENSOR_MAX_MISSED_ROUNDS; round_idx++)
+    {
+        check(sensor_fsm_step(&fsm, now, 3600000U, &act), "reg miss l1");
+        sensor_fsm_on_tx_timeout(&fsm, now);
+        now = fsm.next_wake_tick;
+        check(sensor_fsm_step(&fsm, now, 3600000U, &act), "reg miss l2 #1");
+        sensor_fsm_on_tx_timeout(&fsm, now);
+        now = fsm.next_wake_tick;
+        check(sensor_fsm_step(&fsm, now, 3600000U, &act), "reg miss l2 #2");
+        sensor_fsm_on_tx_timeout(&fsm, now);
+        now = fsm.next_wake_tick;
+    }
+    check(sensor_fsm_get_state(&fsm) == SENSOR_FSM_CHARGE_WAIT,
+          "reg miss enters CHARGE_WAIT");
+    check(fsm.rejoin_pending, "reg miss sets rejoin_pending");
+
+    enter_joining_single_bcn(&fsm, &now, 1U);
+    check(sensor_fsm_step(&fsm, now, 4700000U, &act), "reg miss rejoin tx");
+    check(proto_decode_join_req(act.tx_buf, act.tx_len, &req),
+          "reg miss rejoin decode");
+    check(req.is_rejoin, "reg rejoin after 3 misses has is_rejoin=true");
+}
+
+static void test_regression_weak_teg_stale_beacon(void)
+{
+    sensor_fsm_config_t cfg;
+    sensor_fsm_t fsm;
+    sensor_fsm_action_t act;
+    proto_area_bcn_t bcn;
+    proto_join_rsp_t rsp;
+    uint32_t t0 = 1000000U;
+    uint32_t now = t0;
+    uint32_t bcn_sf_start = 0U;
+    uint32_t bcn_sfd = 0U;
+    uint32_t dither_sleep = SENSOR_RECHARGE_SLEEP_TICKS +
+                            (125U * SENSOR_RAT_TICKS_PER_MS);
+    uint8_t seg;
+    uint8_t wait_idx;
+
+    /* 复现弱取能 614 s 扫描（> 536.87 s 半量程）：必须丢弃过期信标。 */
+    sensor_fsm_config_init(&cfg, 0x6002U);
+    check(sensor_fsm_init(&fsm, &cfg, now), "reg stale init");
+
+    (void)memset(&bcn, 0, sizeof(bcn));
+    bcn.join_permit = true;
+    bcn.area_id = 2U;
+    bcn.sf_idx_epoch = 4U;
+    bcn.occupied_mask = 0x0001U;
+    bcn.free_l2_offset = 1U;
+
+    for (seg = 0U; seg < 16U; seg++)
+    {
+        if (seg > 0U)
+        {
+            for (wait_idx = 0U; wait_idx < 3U; wait_idx++)
+            {
+                check(sensor_fsm_step(&fsm, now, 4400000U, &act),
+                      "reg stale low-V wait");
+                check(act.type == SENSOR_ACT_SLEEP,
+                      "reg stale sleeps while charging");
+                now = act.wake_rat_tick;
+            }
+        }
+
+        check(sensor_fsm_step(&fsm, now, 4600000U, &act), "reg stale sniff");
+        check(act.type == SENSOR_ACT_SNIFF_BCN, "reg stale sniff action");
+        if (seg == 0U)
+        {
+            bcn_sfd = now + SENSOR_L0_BCN_SFD_OFFSET_TICKS;
+            check(sensor_fsm_on_bcn_rx(&fsm, &bcn, -65, bcn_sfd),
+                  "reg stale captures bcn at seg 0");
+        }
+        now = fsm.next_wake_tick;
+    }
+
+    check(TIME_ELAPSED(now, t0) == (614U * 1000U * SENSOR_RAT_TICKS_PER_MS),
+          "reg stale scan elapsed exact 614 s");
+    check(sensor_fsm_step(&fsm, now, 4600000U, &act), "reg stale post-scan");
+    check(act.type == SENSOR_ACT_SLEEP, "reg stale sleeps instead of W_pipe");
+    check(sensor_fsm_get_state(&fsm) == SENSOR_FSM_CHARGE_WAIT,
+          "reg stale returns to CHARGE_WAIT");
+    check(!fsm.best_bcn.valid, "reg stale clears expired beacon");
+    check(TIME_ELAPSED(act.wake_rat_tick, now) == dither_sleep,
+          "reg stale short 10.125 s sleep (never 460 s)");
+
+    /* 验证亚毫秒多次调用不丢失信标年龄余数，且新鲜信标精确对齐 +69 ms。 */
+    now = act.wake_rat_tick;
+    for (seg = 0U; seg < 16U; seg++)
+    {
+        check(sensor_fsm_step(&fsm, now, 4600000U, &act), "reg fresh sniff");
+        if (seg == 15U)
+        {
+            bcn_sf_start = now + 50000U;
+            bcn_sfd = bcn_sf_start + SENSOR_L0_BCN_SFD_OFFSET_TICKS;
+            check(sensor_fsm_on_bcn_rx(&fsm, &bcn, -66, bcn_sfd),
+                  "reg fresh captures bcn at seg 15");
+            check(sensor_fsm_step(&fsm, bcn_sfd + 2000U, 4600000U, &act),
+                  "reg fresh sub-ms tick 1");
+            check(fsm.best_bcn_age_ms == 0U, "reg fresh 0.5 ms stays 0");
+            check(sensor_fsm_step(&fsm, bcn_sfd + 4000U, 4600000U, &act),
+                  "reg fresh sub-ms tick 2");
+            check(fsm.best_bcn_age_ms == 1U,
+                  "reg fresh 0.5+0.5 ms preserves remainder");
+        }
+        now = fsm.next_wake_tick;
+    }
+
+    check(sensor_fsm_step(&fsm, now, 4600000U, &act), "reg fresh post-scan");
+    check(sensor_fsm_get_state(&fsm) == SENSOR_FSM_JOINING,
+          "reg fresh enters JOINING");
+    check((TIME_ELAPSED(act.wake_rat_tick, bcn_sf_start) %
+           SENSOR_SUPERFRAME_TICKS) == SENSOR_L2_TX_OFFSET_TICKS,
+          "reg fresh joins at exact +69.00 ms L2 phase");
+
+    /* JOINING 等充电期间信标过期必须退回 CHARGE_WAIT 而非盲发。 */
+    now = act.wake_rat_tick;
+    for (wait_idx = 0U; wait_idx < 16U; wait_idx++)
+    {
+        check(sensor_fsm_step(&fsm, now, 4400000U, &act),
+              "reg joining low-V wait");
+        now = act.wake_rat_tick;
+    }
+    check(sensor_fsm_get_state(&fsm) == SENSOR_FSM_JOINING,
+          "reg joining still active before 180 s");
+    check(sensor_fsm_step(&fsm, now, 4400000U, &act),
+          "reg joining wait past 180 s");
+    check(sensor_fsm_get_state(&fsm) == SENSOR_FSM_JOINING,
+          "reg joining waits one last step near 180 s");
+    now = act.wake_rat_tick;
+    check(sensor_fsm_step(&fsm, now, 4600000U, &act),
+          "reg joining stale guard");
+    check(act.type == SENSOR_ACT_SLEEP, "reg joining stale blocks TX");
+    check(sensor_fsm_get_state(&fsm) == SENSOR_FSM_CHARGE_WAIT,
+          "reg joining stale returns to CHARGE_WAIT");
+    check(TIME_ELAPSED(act.wake_rat_tick, now) == dither_sleep,
+          "reg joining stale uses 10.125 s dither sleep");
+
+    /* on_join_rsp 接收时刻若信标已过期同样必须拒绝并退回 CHARGE_WAIT。 */
+    now = act.wake_rat_tick;
+    enter_joining_single_bcn(&fsm, &now, 2U);
+    (void)memset(&rsp, 0, sizeof(rsp));
+    rsp.accepted = true;
+    rsp.area_id = 2U;
+    rsp.sensor_id = 0x6002U;
+    rsp.slot_id = 1U;
+    rsp.sf_nom = proto_local_sf_nom(2U, 1U);
+    rsp.local_ch = proto_local_channel(2U);
+    fsm.best_bcn_age_ms = SENSOR_BCN_MAX_AGE_MS;
+    check(!sensor_fsm_on_join_rsp(&fsm, &rsp, fsm.best_bcn_last_tick + 8000U),
+          "reg on_join_rsp rejects stale beacon");
+    check(sensor_fsm_get_state(&fsm) == SENSOR_FSM_CHARGE_WAIT,
+          "reg on_join_rsp stale returns to CHARGE_WAIT");
+    check(!fsm.best_bcn.valid, "reg on_join_rsp stale clears best_bcn");
+}
+
+static void test_regression_retry_l2_brownout_seq12(void)
+{
+    sensor_fsm_t fsm;
+    sensor_fsm_action_t act;
+    proto_s_data_t sdata;
+    uint8_t buf[PROTO_S_DATA_LEN];
+    uint32_t now = 2000000U;
+
+    restore_helper(&fsm, 0x6003U, 1U, 2U, now);
+    fsm.seq12 = 42U;
+
+    /* Round 1: L1 发送 seq12=42, temp=2500，随后 ACK 超时进入 RETRY_L2。 */
+    check(sensor_fsm_step(&fsm, now, 3500000U, &act), "reg bo l1 step");
+    check(sensor_fsm_set_measurement(&fsm, 2500, 5000U), "reg bo l1 sample");
+    check(sensor_fsm_build_s_data(&fsm, buf, PROTO_S_DATA_LEN) ==
+          PROTO_S_DATA_LEN,
+          "reg bo l1 build");
+    check(proto_decode_s_data(buf, PROTO_S_DATA_LEN, &sdata),
+          "reg bo l1 decode");
+    check(sdata.record.seq12 == 42U && sdata.record.temp_centi_c == 2500,
+          "reg bo l1 frame exact");
+    sensor_fsm_on_tx_timeout(&fsm, now);
+    check(sensor_fsm_get_state(&fsm) == SENSOR_FSM_RETRY_L2,
+          "reg bo enters RETRY_L2");
+
+    /* L2 唤醒遭遇 3.1 V 欠压跳过：必须递增 seq12 防止下轮重号。 */
+    now = fsm.next_wake_tick;
+    check(sensor_fsm_step(&fsm, now, 3100000U, &act), "reg bo l2 brownout");
+    check(act.type == SENSOR_ACT_SLEEP, "reg bo skips TX at 3.1 V");
+    check(sensor_fsm_get_state(&fsm) == SENSOR_FSM_STEADY_L1,
+          "reg bo returns to STEADY_L1");
+    check(!fsm.has_cached_sample, "reg bo clears cached sample");
+    check(fsm.seq12 == 43U, "reg bo increments seq12 to 43");
+
+    /* Round 2: 新采样 temp=3500 必须携带 seq12=43。 */
+    now = act.wake_rat_tick;
+    check(sensor_fsm_step(&fsm, now, 3500000U, &act), "reg bo round2 step");
+    check(act.need_sample, "reg bo round2 requests new sample");
+    check(sensor_fsm_set_measurement(&fsm, 3500, 5100U),
+          "reg bo round2 sample");
+    check(sensor_fsm_build_s_data(&fsm, buf, PROTO_S_DATA_LEN) ==
+          PROTO_S_DATA_LEN,
+          "reg bo round2 build");
+    check(proto_decode_s_data(buf, PROTO_S_DATA_LEN, &sdata),
+          "reg bo round2 decode");
+    check(sdata.record.seq12 == 43U && sdata.record.temp_centi_c == 3500,
+          "reg bo round2 carries seq12=43 and temp=3500");
+}
+
+static void check_empty_scan_dither(uint16_t win_ms,
+                                    uint8_t segs_per_ch,
+                                    uint32_t expected_dither_ms)
+{
+    sensor_fsm_config_t cfg;
+    sensor_fsm_t fsm;
+    sensor_fsm_action_t act;
+    uint32_t t0 = 4000000U;
+    uint32_t now = t0;
+    uint32_t total_segs = (uint32_t)PROTO_CHANNEL_COUNT * (uint32_t)segs_per_ch;
+    uint32_t seg;
+    uint32_t phase_ms;
+
+    sensor_fsm_config_init(&cfg, 0x6004U);
+    cfg.sniff_window_ms = win_ms;
+    check(sensor_fsm_init(&fsm, &cfg, now), "reg dither init");
+
+    for (seg = 0U; seg < total_segs; seg++)
+    {
+        check(sensor_fsm_step(&fsm, now, 4700000U, &act), "reg dither sniff");
+        check(act.type == SENSOR_ACT_SNIFF_BCN, "reg dither sniff action");
+        now = fsm.next_wake_tick;
+    }
+
+    check(sensor_fsm_step(&fsm, now, 4700000U, &act), "reg dither fallback");
+    check(act.type == SENSOR_ACT_SLEEP, "reg dither fallback sleeps");
+    check(sensor_fsm_get_state(&fsm) == SENSOR_FSM_CHARGE_WAIT,
+          "reg dither fallback enters CHARGE_WAIT");
+
+    now = act.wake_rat_tick;
+    check(sensor_fsm_step(&fsm, now, 4700000U, &act), "reg dither round2");
+    check(act.type == SENSOR_ACT_SNIFF_BCN, "reg dither round2 sniffs");
+    phase_ms = (TIME_ELAPSED(act.wake_rat_tick, t0) /
+                SENSOR_RAT_TICKS_PER_MS) % 1000U;
+    check(phase_ms == expected_dither_ms, "reg dither shifts round2 phase");
+}
+
+static void test_regression_boundary_straddling_beacon(void)
+{
+    sensor_fsm_config_t cfg;
+    sensor_fsm_t fsm;
+    sensor_fsm_action_t act;
+    proto_area_bcn_t bcn;
+    uint32_t t0 = 3000000U;
+    uint32_t now = t0;
+    uint32_t bcn_start = t0 + (242U * SENSOR_RAT_TICKS_PER_MS);
+    uint32_t bcn_sfd = bcn_start + SENSOR_L0_BCN_SFD_OFFSET_TICKS;
+    uint32_t bcn_end = bcn_start + (10880U * 4U);
+    uint8_t seg;
+
+    /* 10.88 ms 信标占 [242.00..252.88] ms，必须被第 0 段 [0..265] ms 完整捕获。 */
+    sensor_fsm_config_init(&cfg, 0x6004U);
+    check(sensor_fsm_init(&fsm, &cfg, now), "reg straddle init");
+    check(sensor_fsm_step(&fsm, now, 4700000U, &act), "reg straddle seg0");
+    check(act.type == SENSOR_ACT_SNIFF_BCN, "reg straddle seg0 sniff");
+    check(act.rx_window_ms == 265U, "reg straddle window 265 ms");
+    check(TIME_AFTER_EQ(bcn_start, act.wake_rat_tick),
+          "reg straddle bcn starts inside seg0");
+    check(TIME_AFTER_EQ(act.wake_rat_tick +
+                        ((uint32_t)act.rx_window_ms * SENSOR_RAT_TICKS_PER_MS),
+                        bcn_end),
+          "reg straddle bcn ends inside seg0");
+
+    (void)memset(&bcn, 0, sizeof(bcn));
+    bcn.join_permit = true;
+    bcn.area_id = 0U;
+    bcn.sf_idx_epoch = 3U;
+    bcn.occupied_mask = 0x0001U;
+    bcn.free_l2_offset = 1U;
+    check(sensor_fsm_on_bcn_rx(&fsm, &bcn, -64, bcn_sfd),
+          "reg straddle captured intact on round 1");
+
+    now = fsm.next_wake_tick;
+    for (seg = 1U; seg < 16U; seg++)
+    {
+        check(sensor_fsm_step(&fsm, now, 4700000U, &act),
+              "reg straddle rest seg");
+        now = fsm.next_wake_tick;
+    }
+    check(sensor_fsm_step(&fsm, now, 4700000U, &act), "reg straddle finish");
+    check(sensor_fsm_get_state(&fsm) == SENSOR_FSM_JOINING,
+          "reg straddle enters JOINING on round 1");
+
+    /* 空扫回退时第 2 轮起点相位必须抖动 +125 ms / +250 ms（mod 1000 ms）。 */
+    check_empty_scan_dither(SENSOR_SNIFF_WIN_QUARTER_MS, 4U, 125U);
+    check_empty_scan_dither(SENSOR_SNIFF_WIN_HALF_MS, 2U, 250U);
+}
+
+static void test_regression_restore_and_missing_sample(void)
+{
+    sensor_fsm_config_t cfg;
+    sensor_fsm_t fsm;
+    sensor_binding_t binding;
+    sensor_fsm_action_t act;
+    uint32_t now = 5000000U;
+
+    sensor_fsm_config_init(&cfg, 0x6005U);
+    check(sensor_fsm_init(&fsm, &cfg, now), "reg restore init");
+
+    /* 人为注入脏状态，验证 restore_binding 彻底清理残留缓存与标志。 */
+    fsm.has_cached_sample = true;
+    fsm.cached_temp_centi_c = 1234;
+    fsm.best_bcn.valid = true;
+    fsm.best_bcn_age_ms = 9000U;
+    fsm.best_bcn_last_tick = 1111U;
+    fsm.rejoin_pending = true;
+
+    (void)memset(&binding, 0, sizeof(binding));
+    binding.area_id = 1U;
+    binding.slot_id = 3U;
+    binding.sf_nom = proto_local_sf_nom(1U, 3U);
+    binding.local_ch = proto_local_channel(1U);
+    binding.valid = true;
+
+    check(sensor_fsm_restore_binding(&fsm, &binding, now),
+          "reg restore succeeds");
+    check(!fsm.has_cached_sample, "reg restore clears has_cached_sample");
+    check(!fsm.best_bcn.valid, "reg restore clears best_bcn.valid");
+    check(fsm.best_bcn_age_ms == 0U && fsm.best_bcn_last_tick == 0U,
+          "reg restore clears best_bcn age state");
+    check(!fsm.rejoin_pending, "reg restore clears rejoin_pending");
+
+    /* L1 未写入采样即超时进入 RETRY_L2 时，need_sample 必须为 true。 */
+    check(sensor_fsm_step(&fsm, now, 3500000U, &act), "reg miss_s l1 step");
+    check(act.need_sample && (act.tx_len == 0U),
+          "reg miss_s l1 requests sample without stale frame");
+    sensor_fsm_on_tx_timeout(&fsm, now);
+    check(sensor_fsm_get_state(&fsm) == SENSOR_FSM_RETRY_L2,
+          "reg miss_s enters RETRY_L2");
+
+    now = fsm.next_wake_tick;
+    check(sensor_fsm_step(&fsm, now, 3500000U, &act), "reg miss_s l2 step");
+    check(act.type == SENSOR_ACT_SAMPLE_AND_TX_DATA, "reg miss_s l2 action");
+    check(act.need_sample, "reg miss_s l2 sets need_sample=true");
+    check(act.tx_len == 0U, "reg miss_s l2 emits no empty frame");
+}
+
 int main(void)
 {
     test_init_and_restore_validation();
@@ -879,6 +1283,11 @@ int main(void)
     test_scenario4_l2_retry_preserves_seq_and_sample();
     test_scenario5_three_missed_rounds_reacquire();
     test_scenario6_wrap_seq12_and_brownout();
+    test_regression_rejoin_flag();
+    test_regression_weak_teg_stale_beacon();
+    test_regression_retry_l2_brownout_seq12();
+    test_regression_boundary_straddling_beacon();
+    test_regression_restore_and_missing_sample();
 
     printf("sensor_fsm_test: PASS\n");
     return EXIT_SUCCESS;

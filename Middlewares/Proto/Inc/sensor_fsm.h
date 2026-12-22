@@ -31,6 +31,8 @@
 #define SENSOR_STEADY_MIN_UV           3200000U                                /* 稳态 L1/L2 发送欠压门限（3.2 V） */
 #define SENSOR_DRIFT_UPDATE_MAX_ERR    16000                                   /* 频偏更新最大相偏（4.00 ms） */
 #define SENSOR_DRIFT_CLAMP_TICKS       12000                                   /* 频偏限幅（+-100 ppm / 30 s） */
+#define SENSOR_SNIFF_OVERLAP_MS        15U                                     /* 分段嗅探边界重叠（>10.88 ms） */
+#define SENSOR_BCN_MAX_AGE_MS          180000U                                 /* 候选信标最大有效期（180 s） */
 
 /**
  * @brief V3.0 传感器节点主状态枚举。
@@ -126,6 +128,9 @@ typedef struct
     uint16_t cached_hum_centi_pct;                                             /* 缓存湿度（0.01 %RH/LSB） */
     bool has_cached_sample;                                                    /* 缓存测量值有效标志 */
     bool recharge_pending;                                                     /* 分段间补能休眠待执行标志 */
+    bool rejoin_pending;                                                       /* 待发送重入网标志（is_rejoin） */
+    uint32_t best_bcn_age_ms;                                                  /* 候选信标累计年龄（ms，饱和） */
+    uint32_t best_bcn_last_tick;                                               /* 上次更新信标年龄的 RAT 时刻 */
     uint32_t next_wake_tick;                                                   /* 下一次计划唤醒 RAT 时刻 */
     uint32_t nominal_l1_sf_anchor_tick;                                        /* 标称 L1 超帧锚点 RAT 时刻 */
     int32_t drift_ticks_per_cycle;                                             /* 晶振频偏估计（ticks/30 s） */

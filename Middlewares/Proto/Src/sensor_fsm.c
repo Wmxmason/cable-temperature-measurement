@@ -15,6 +15,61 @@ static uint32_t apply_phase_offset(uint32_t tick, int32_t phase_err)
     return tick + (0U - (uint32_t)phase_err);
 }
 
+/* 清除最强候选信标及其年龄追踪状态。 */
+static void clear_best_bcn(sensor_fsm_t *fsm)
+{
+    fsm->best_bcn.valid = false;
+    fsm->best_bcn.rssi_dbm = INT8_MIN;
+    fsm->best_bcn_age_ms = 0U;
+    fsm->best_bcn_last_tick = 0U;
+}
+
+/*
+ * 增量推进候选信标累计年龄（ms，饱和累加，保留不足 1 ms 的 tick 余数）。
+ * 即使弱取能导致扫描总耗时跨越 32 位 RAT 半量程，也能准确判定信标过期。
+ */
+static void advance_bcn_age(sensor_fsm_t *fsm, uint32_t now_rat_tick)
+{
+    uint32_t delta_ms;
+
+    if (!fsm->best_bcn.valid)
+    {
+        return;
+    }
+
+    if (TIME_BEFORE(now_rat_tick, fsm->best_bcn_last_tick))
+    {
+        return;
+    }
+
+    delta_ms = TIME_ELAPSED(now_rat_tick, fsm->best_bcn_last_tick) /
+               SENSOR_RAT_TICKS_PER_MS;
+    if (delta_ms > (UINT32_MAX - fsm->best_bcn_age_ms))
+    {
+        fsm->best_bcn_age_ms = UINT32_MAX;
+    }
+    else
+    {
+        fsm->best_bcn_age_ms += delta_ms;
+    }
+
+    fsm->best_bcn_last_tick += delta_ms * SENSOR_RAT_TICKS_PER_MS;
+}
+
+/* 判断候选信标是否缺失或已超过安全时效上限。 */
+static bool bcn_is_stale(const sensor_fsm_t *fsm)
+{
+    return (!fsm->best_bcn.valid) ||
+           (fsm->best_bcn_age_ms > SENSOR_BCN_MAX_AGE_MS);
+}
+
+/* 扫描失败回退休眠时附加半段相位抖动，打破模 1000 ms 锁相。 */
+static uint32_t scan_fail_dither_ticks(const sensor_fsm_t *fsm)
+{
+    return ((uint32_t)(fsm->cfg.sniff_window_ms / 2U) *
+            SENSOR_RAT_TICKS_PER_MS);
+}
+
 void sensor_fsm_config_init(sensor_fsm_config_t *cfg, uint16_t sensor_id)
 {
     if (cfg == NULL)
@@ -87,7 +142,10 @@ bool sensor_fsm_restore_binding(sensor_fsm_t *fsm,
     fsm->state = SENSOR_FSM_STEADY_L1;
     fsm->missed_rounds = 0U;
     fsm->l2_retry_attempt = 0U;
+    fsm->has_cached_sample = false;
     fsm->recharge_pending = false;
+    fsm->rejoin_pending = false;
+    clear_best_bcn(fsm);
     fsm->drift_ticks_per_cycle = 0;
     fsm->nominal_l1_sf_anchor_tick = now_rat_tick - SENSOR_L1_TX_OFFSET_TICKS;
     fsm->next_wake_tick = now_rat_tick;
@@ -123,6 +181,9 @@ bool sensor_fsm_step(sensor_fsm_t *fsm,
                      sensor_fsm_action_t *action)
 {
     uint32_t sf_start;
+    uint32_t min_offset_ticks;
+    uint32_t elapsed_ticks;
+    uint32_t extra_sf;
     uint32_t target;
     proto_join_req_t req;
     size_t tx_len;
@@ -133,6 +194,7 @@ bool sensor_fsm_step(sensor_fsm_t *fsm,
     }
 
     (void)memset(action, 0, sizeof(*action));
+    advance_bcn_age(fsm, now_rat_tick);
 
     if (fsm->state == SENSOR_FSM_CHARGE_WAIT)
     {
@@ -154,8 +216,7 @@ bool sensor_fsm_step(sensor_fsm_t *fsm,
         fsm->state = SENSOR_FSM_SCAN_BCN;
         fsm->scan_ch_idx = 0U;
         fsm->scan_seg_idx = 0U;
-        fsm->best_bcn.valid = false;
-        fsm->best_bcn.rssi_dbm = INT8_MIN;
+        clear_best_bcn(fsm);
         fsm->recharge_pending = false;
     }
 
@@ -172,19 +233,34 @@ bool sensor_fsm_step(sensor_fsm_t *fsm,
 
         if (fsm->scan_ch_idx >= PROTO_CHANNEL_COUNT)
         {
-            if (fsm->best_bcn.valid)
+            if (fsm->best_bcn.valid && (!bcn_is_stale(fsm)))
             {
                 fsm->state = SENSOR_FSM_JOINING;
                 fsm->join_attempts = 0U;
                 sf_start = fsm->best_bcn.rx_sfd_rat_tick -
                            SENSOR_L0_BCN_SFD_OFFSET_TICKS;
-                target = sf_start +
-                         ((uint32_t)fsm->best_bcn.free_l2_offset *
-                          SENSOR_SUPERFRAME_TICKS) +
-                         SENSOR_L2_TX_OFFSET_TICKS;
-                while (TIME_BEFORE(target, now_rat_tick))
+                min_offset_ticks = ((uint32_t)fsm->best_bcn.free_l2_offset *
+                                    SENSOR_SUPERFRAME_TICKS) +
+                                   SENSOR_L2_TX_OFFSET_TICKS;
+                if (TIME_BEFORE(now_rat_tick, sf_start))
                 {
-                    target += SENSOR_SUPERFRAME_TICKS;
+                    target = sf_start + min_offset_ticks;
+                }
+                else
+                {
+                    elapsed_ticks = TIME_ELAPSED(now_rat_tick, sf_start);
+                    if (elapsed_ticks <= min_offset_ticks)
+                    {
+                        target = sf_start + min_offset_ticks;
+                    }
+                    else
+                    {
+                        extra_sf = ((elapsed_ticks - min_offset_ticks) +
+                                    (SENSOR_SUPERFRAME_TICKS - 1U)) /
+                                   SENSOR_SUPERFRAME_TICKS;
+                        target = sf_start + min_offset_ticks +
+                                 (extra_sf * SENSOR_SUPERFRAME_TICKS);
+                    }
                 }
 
                 fsm->next_wake_tick = target;
@@ -197,9 +273,11 @@ bool sensor_fsm_step(sensor_fsm_t *fsm,
             }
             else
             {
+                clear_best_bcn(fsm);
                 fsm->state = SENSOR_FSM_CHARGE_WAIT;
                 fsm->next_wake_tick = now_rat_tick +
-                                      SENSOR_RECHARGE_SLEEP_TICKS;
+                                      SENSOR_RECHARGE_SLEEP_TICKS +
+                                      scan_fail_dither_ticks(fsm);
                 action->type = SENSOR_ACT_SLEEP;
                 action->wake_rat_tick = fsm->next_wake_tick;
                 return true;
@@ -218,7 +296,8 @@ bool sensor_fsm_step(sensor_fsm_t *fsm,
 
             action->type = SENSOR_ACT_SNIFF_BCN;
             action->channel = fsm->scan_ch_idx;
-            action->rx_window_ms = fsm->cfg.sniff_window_ms;
+            action->rx_window_ms = (uint16_t)(fsm->cfg.sniff_window_ms +
+                                              SENSOR_SNIFF_OVERLAP_MS);
             action->wake_rat_tick = now_rat_tick;
 
             fsm->scan_seg_idx++;
@@ -229,8 +308,8 @@ bool sensor_fsm_step(sensor_fsm_t *fsm,
             }
 
             /*
-             * 10 s + win_ms 按整数超帧偏移 win_ms (mod 1000 ms) 自然滑移相位，
-             * 连续扫满 scan_segments_per_ch 段即可无盲区覆盖完整 1 s 超帧。
+             * 嗅探窗加 15 ms 重叠覆盖 10.88 ms 信标跨界盲区，步进仍按
+             * 10 s + win_ms（mod 1000 ms）滑移相位，覆盖完整 1 s 超帧。
              */
             fsm->recharge_pending = true;
             fsm->next_wake_tick = now_rat_tick +
@@ -250,6 +329,18 @@ bool sensor_fsm_step(sensor_fsm_t *fsm,
             return true;
         }
 
+        if (bcn_is_stale(fsm))
+        {
+            clear_best_bcn(fsm);
+            fsm->state = SENSOR_FSM_CHARGE_WAIT;
+            fsm->next_wake_tick = now_rat_tick +
+                                  SENSOR_RECHARGE_SLEEP_TICKS +
+                                  scan_fail_dither_ticks(fsm);
+            action->type = SENSOR_ACT_SLEEP;
+            action->wake_rat_tick = fsm->next_wake_tick;
+            return true;
+        }
+
         if (supply_uv < fsm->cfg.vin_min_uv)
         {
             fsm->next_wake_tick = now_rat_tick + SENSOR_RECHARGE_SLEEP_TICKS;
@@ -260,7 +351,7 @@ bool sensor_fsm_step(sensor_fsm_t *fsm,
 
         if (fsm->join_attempts >= SENSOR_JOIN_MAX_ATTEMPTS)
         {
-            fsm->best_bcn.valid = false;
+            clear_best_bcn(fsm);
             fsm->state = SENSOR_FSM_CHARGE_WAIT;
             fsm->next_wake_tick = now_rat_tick + SENSOR_RECHARGE_SLEEP_TICKS;
             action->type = SENSOR_ACT_SLEEP;
@@ -268,7 +359,7 @@ bool sensor_fsm_step(sensor_fsm_t *fsm,
             return true;
         }
 
-        req.is_rejoin = fsm->binding.valid;
+        req.is_rejoin = fsm->rejoin_pending;
         req.target_area_id = fsm->best_bcn.area_id;
         req.sensor_id = fsm->cfg.sensor_id;
         tx_len = proto_encode_join_req(&req,
@@ -312,6 +403,12 @@ bool sensor_fsm_step(sensor_fsm_t *fsm,
         /* 稳态欠压保护：跳过本轮发送但保留配对绑定与超帧相位节拍。 */
         if (supply_uv < SENSOR_STEADY_MIN_UV)
         {
+            /* 本轮已发射过 L1 或已有缓存采样时必须递增 seq12 防去重丢包。 */
+            if ((fsm->state == SENSOR_FSM_RETRY_L2) || fsm->has_cached_sample)
+            {
+                fsm->seq12 = (uint16_t)((fsm->seq12 + 1U) & PROTO_SEQ12_MASK);
+            }
+
             fsm->nominal_l1_sf_anchor_tick = apply_phase_offset(
                 fsm->nominal_l1_sf_anchor_tick + SENSOR_CYCLE_TICKS,
                 fsm->drift_ticks_per_cycle);
@@ -329,7 +426,8 @@ bool sensor_fsm_step(sensor_fsm_t *fsm,
         action->channel = fsm->binding.local_ch;
         action->rx_window_ms = SENSOR_L2_RX_WINDOW_MS;
         action->wake_rat_tick = now_rat_tick;
-        action->need_sample = (fsm->state == SENSOR_FSM_STEADY_L1);
+        action->need_sample = (fsm->state == SENSOR_FSM_STEADY_L1) ||
+                              (!fsm->has_cached_sample);
 
         if (fsm->has_cached_sample)
         {
@@ -382,6 +480,8 @@ bool sensor_fsm_on_bcn_rx(sensor_fsm_t *fsm,
         fsm->best_bcn.free_l2_offset = bcn->free_l2_offset;
         fsm->best_bcn.rssi_dbm = rssi_dbm;
         fsm->best_bcn.rx_sfd_rat_tick = rx_sfd_rat_tick;
+        fsm->best_bcn_age_ms = 0U;
+        fsm->best_bcn_last_tick = rx_sfd_rat_tick;
     }
 
     return true;
@@ -403,6 +503,17 @@ bool sensor_fsm_on_join_rsp(sensor_fsm_t *fsm,
         return false;
     }
 
+    advance_bcn_age(fsm, rx_sfd_rat_tick);
+    if (bcn_is_stale(fsm))
+    {
+        clear_best_bcn(fsm);
+        fsm->state = SENSOR_FSM_CHARGE_WAIT;
+        fsm->next_wake_tick = rx_sfd_rat_tick +
+                              SENSOR_RECHARGE_SLEEP_TICKS +
+                              scan_fail_dither_ticks(fsm);
+        return false;
+    }
+
     if ((rsp->sensor_id != fsm->cfg.sensor_id) ||
         (rsp->area_id != fsm->best_bcn.area_id))
     {
@@ -411,7 +522,7 @@ bool sensor_fsm_on_join_rsp(sensor_fsm_t *fsm,
 
     if (!rsp->accepted)
     {
-        fsm->best_bcn.valid = false;
+        clear_best_bcn(fsm);
         fsm->state = SENSOR_FSM_CHARGE_WAIT;
         fsm->next_wake_tick = rx_sfd_rat_tick + SENSOR_RECHARGE_SLEEP_TICKS;
         return false;
@@ -461,6 +572,8 @@ bool sensor_fsm_on_join_rsp(sensor_fsm_t *fsm,
     fsm->missed_rounds = 0U;
     fsm->l2_retry_attempt = 0U;
     fsm->recharge_pending = false;
+    fsm->rejoin_pending = false;
+    clear_best_bcn(fsm);
     fsm->drift_ticks_per_cycle = 0;
     fsm->has_cached_sample = false;
     fsm->state = SENSOR_FSM_STEADY_L1;
@@ -539,7 +652,8 @@ bool sensor_fsm_on_s_ack(sensor_fsm_t *fsm,
     if (ack->rejoin_req)
     {
         fsm->binding.valid = false;
-        fsm->best_bcn.valid = false;
+        fsm->rejoin_pending = true;
+        clear_best_bcn(fsm);
         fsm->has_cached_sample = false;
         fsm->state = SENSOR_FSM_CHARGE_WAIT;
         fsm->next_wake_tick = now_rat_tick + SENSOR_RECHARGE_SLEEP_TICKS;
@@ -589,7 +703,7 @@ void sensor_fsm_on_tx_timeout(sensor_fsm_t *fsm, uint32_t now_rat_tick)
     {
         if (fsm->join_attempts >= SENSOR_JOIN_MAX_ATTEMPTS)
         {
-            fsm->best_bcn.valid = false;
+            clear_best_bcn(fsm);
             fsm->state = SENSOR_FSM_CHARGE_WAIT;
             fsm->next_wake_tick = now_rat_tick + SENSOR_RECHARGE_SLEEP_TICKS;
         }
@@ -623,7 +737,8 @@ void sensor_fsm_on_tx_timeout(sensor_fsm_t *fsm, uint32_t now_rat_tick)
             if (fsm->missed_rounds >= fsm->cfg.max_missed_rounds)
             {
                 fsm->binding.valid = false;
-                fsm->best_bcn.valid = false;
+                fsm->rejoin_pending = true;
+                clear_best_bcn(fsm);
                 fsm->state = SENSOR_FSM_CHARGE_WAIT;
                 fsm->next_wake_tick = now_rat_tick;
             }
