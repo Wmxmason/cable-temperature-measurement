@@ -164,3 +164,93 @@ bool proto_peek_frame_type(const uint8_t *buf,
     *type = (proto_frame_type_t)raw_type;
     return true;
 }
+
+uint16_t proto_pack_seq12_age4(uint16_t seq12, uint8_t age4)
+{
+    uint16_t seq_part = (uint16_t)((seq12 & PROTO_SEQ12_MASK) << 4U);
+    uint16_t age_part = (uint16_t)(age4 & PROTO_AGE4_MASK);
+
+    return (uint16_t)(seq_part | age_part);
+}
+
+void proto_unpack_seq12_age4(uint16_t packed, uint16_t *seq12, uint8_t *age4)
+{
+    if (seq12 != NULL)
+    {
+        *seq12 = (uint16_t)((packed >> 4U) & PROTO_SEQ12_MASK);
+    }
+
+    if (age4 != NULL)
+    {
+        *age4 = (uint8_t)(packed & PROTO_AGE4_MASK);
+    }
+}
+
+bool proto_record_encode(const proto_record_t *rec,
+                         uint8_t out[PROTO_RECORD_SIZE])
+{
+    uint16_t packed;
+
+    if ((rec == NULL) || (out == NULL))
+    {
+        return false;
+    }
+
+    if ((rec->seq12 > PROTO_SEQ12_MAX) || (rec->age4 > PROTO_AGE4_MAX))
+    {
+        return false;
+    }
+
+    packed = proto_pack_seq12_age4(rec->seq12, rec->age4);
+    proto_put_u16_le(&out[0], rec->area_id);
+    proto_put_u16_le(&out[2], rec->sensor_id);
+    proto_put_i16_le(&out[4], rec->temp_centi_c);
+    proto_put_u16_le(&out[6], rec->hum_centi_pct);
+    proto_put_u16_le(&out[8], packed);
+    return true;
+}
+
+bool proto_record_decode(const uint8_t in[PROTO_RECORD_SIZE],
+                         proto_record_t *rec)
+{
+    uint16_t packed;
+
+    if ((in == NULL) || (rec == NULL))
+    {
+        return false;
+    }
+
+    rec->area_id = proto_get_u16_le(&in[0]);
+    rec->sensor_id = proto_get_u16_le(&in[2]);
+    rec->temp_centi_c = proto_get_i16_le(&in[4]);
+    rec->hum_centi_pct = proto_get_u16_le(&in[6]);
+    packed = proto_get_u16_le(&in[8]);
+    proto_unpack_seq12_age4(packed, &rec->seq12, &rec->age4);
+    return true;
+}
+
+bool proto_record_advance_age(proto_record_t *rec, uint32_t delta_sec)
+{
+    uint32_t added_steps;
+
+    if (rec == NULL)
+    {
+        return false;
+    }
+
+    if (rec->age4 >= PROTO_AGE4_MAX)
+    {
+        rec->age4 = PROTO_AGE4_MAX;
+        return false;
+    }
+
+    added_steps = delta_sec / PROTO_AGE_STEP_SEC;
+    if (added_steps >= (uint32_t)(PROTO_AGE4_MAX - rec->age4))
+    {
+        rec->age4 = PROTO_AGE4_MAX;
+        return false;
+    }
+
+    rec->age4 = (uint8_t)(rec->age4 + (uint8_t)added_steps);
+    return true;
+}

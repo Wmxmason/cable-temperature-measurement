@@ -180,6 +180,159 @@ static void test_le_helpers(void)
     check(proto_get_u32_le(buf) == 0x12345678UL, "get_u32_le roundtrip");
 }
 
+static void test_seq12_age4(void)
+{
+    static const uint16_t seq_cases[] = { 0U, 1U, 0x05A5U, 4095U };
+    size_t i;
+    uint8_t age;
+    uint16_t out_seq;
+    uint8_t out_age;
+    uint16_t packed;
+
+    for (i = 0U; i < sizeof(seq_cases) / sizeof(seq_cases[0]); i++)
+    {
+        for (age = 0U; age <= PROTO_AGE4_MAX; age++)
+        {
+            packed = proto_pack_seq12_age4(seq_cases[i], age);
+            out_seq = 0xFFFFU;
+            out_age = 0xFFU;
+            proto_unpack_seq12_age4(packed, &out_seq, &out_age);
+            check(out_seq == seq_cases[i], "seq12 roundtrip");
+            check(out_age == age, "age4 roundtrip");
+        }
+    }
+
+    packed = proto_pack_seq12_age4(0xF123U, 0xF9U);
+    check(packed == 0x1239U, "pack_seq12_age4 masks overflow bits");
+
+    out_seq = 0U;
+    out_age = 0U;
+    proto_unpack_seq12_age4(packed, &out_seq, NULL);
+    check(out_seq == 0x0123U, "unpack optional NULL age4");
+    proto_unpack_seq12_age4(packed, NULL, &out_age);
+    check(out_age == 0x09U, "unpack optional NULL seq12");
+    proto_unpack_seq12_age4(packed, NULL, NULL);
+}
+
+static void test_record_codec(void)
+{
+    static const int16_t temp_cases[] = { -1525, INT16_MIN, 0, INT16_MAX };
+    static const uint8_t expected_wire[PROTO_RECORD_SIZE] =
+    {
+        0x02U, 0x01U, 0x04U, 0x03U, 0x0BU,
+        0xFAU, 0x2EU, 0x16U, 0xCDU, 0xABU
+    };
+    uint8_t wire[PROTO_RECORD_SIZE];
+    proto_record_t src;
+    proto_record_t dst;
+    size_t i;
+    uint8_t age;
+
+    src.area_id = 0x0102U;
+    src.sensor_id = 0x0304U;
+    src.temp_centi_c = -1525;
+    src.hum_centi_pct = 5678U;
+    src.seq12 = 0x0ABCU;
+    src.age4 = 0x0DU;
+
+    check(proto_record_encode(&src, wire), "record encode valid wire vector");
+    check(memcmp(wire, expected_wire, PROTO_RECORD_SIZE) == 0,
+          "record wire bytes match LE layout");
+
+    memset(&dst, 0, sizeof(dst));
+    check(proto_record_decode(wire, &dst), "record decode valid wire vector");
+    check(dst.area_id == src.area_id, "decoded area_id");
+    check(dst.sensor_id == src.sensor_id, "decoded sensor_id");
+    check(dst.temp_centi_c == src.temp_centi_c, "decoded temp_centi_c");
+    check(dst.hum_centi_pct == src.hum_centi_pct, "decoded hum_centi_pct");
+    check(dst.seq12 == src.seq12, "decoded seq12");
+    check(dst.age4 == src.age4, "decoded age4");
+
+    for (i = 0U; i < sizeof(temp_cases) / sizeof(temp_cases[0]); i++)
+    {
+        for (age = 0U; age <= PROTO_AGE4_MAX; age++)
+        {
+            src.temp_centi_c = temp_cases[i];
+            src.seq12 = PROTO_SEQ12_MAX;
+            src.age4 = age;
+
+            check(proto_record_encode(&src, wire), "record encode sweep");
+            memset(&dst, 0, sizeof(dst));
+            check(proto_record_decode(wire, &dst), "record decode sweep");
+            check(dst.temp_centi_c == temp_cases[i], "temp sweep roundtrip");
+            check(dst.seq12 == PROTO_SEQ12_MAX, "seq12 max sweep roundtrip");
+            check(dst.age4 == age, "age4 sweep roundtrip");
+        }
+    }
+
+    check(!proto_record_encode(NULL, wire), "encode rejects NULL rec");
+    check(!proto_record_encode(&src, NULL), "encode rejects NULL out");
+    check(!proto_record_decode(NULL, &dst), "decode rejects NULL in");
+    check(!proto_record_decode(wire, NULL), "decode rejects NULL rec");
+
+    src.seq12 = PROTO_SEQ12_MAX + 1U;
+    src.age4 = 0U;
+    check(!proto_record_encode(&src, wire), "encode rejects seq12=4096");
+
+    src.seq12 = 0U;
+    src.age4 = PROTO_AGE4_MAX + 1U;
+    check(!proto_record_encode(&src, wire), "encode rejects age4=16");
+}
+
+static void test_record_advance_age(void)
+{
+    proto_record_t rec;
+    uint8_t step;
+
+    memset(&rec, 0, sizeof(rec));
+    check(!proto_record_advance_age(NULL, 6U), "advance_age rejects NULL");
+
+    rec.age4 = 0U;
+    check(proto_record_advance_age(&rec, 0U), "delta 0 keeps alive");
+    check(rec.age4 == 0U, "delta 0 leaves age4 unchanged");
+    check(proto_record_advance_age(&rec, 5U), "delta 5 keeps alive");
+    check(rec.age4 == 0U, "delta 5 leaves age4 unchanged");
+
+    for (step = 1U; step <= 14U; step++)
+    {
+        check(proto_record_advance_age(&rec, PROTO_AGE_STEP_SEC),
+              "step 1..14 stays alive");
+        check(rec.age4 == step, "age4 increments by 1 per 6 s");
+    }
+
+    check(!proto_record_advance_age(&rec, PROTO_AGE_STEP_SEC),
+          "step 14->15 expires record");
+    check(rec.age4 == PROTO_AGE4_MAX, "expired age4 clamped to 15");
+
+    check(!proto_record_advance_age(&rec, 0U),
+          "already expired age4=15 with delta=0 returns false");
+    check(rec.age4 == PROTO_AGE4_MAX, "already expired stays at 15");
+
+    rec.age4 = 20U;
+    check(!proto_record_advance_age(&rec, 0U),
+          "out-of-range age4=20 with delta=0 returns false");
+    check(rec.age4 == PROTO_AGE4_MAX, "out-of-range age4 clamped to 15");
+
+    rec.age4 = 0U;
+    check(proto_record_advance_age(&rec, 84U), "84 s from 0 stays alive");
+    check(rec.age4 == 14U, "84 s advances to 14");
+
+    rec.age4 = 0U;
+    check(!proto_record_advance_age(&rec, PROTO_RECORD_MAX_AGE_SEC),
+          "90 s from 0 expires immediately");
+    check(rec.age4 == PROTO_AGE4_MAX, "90 s clamps age4 to 15");
+
+    rec.age4 = 0U;
+    check(!proto_record_advance_age(&rec, UINT32_MAX),
+          "UINT32_MAX from 0 expires overflow-safely");
+    check(rec.age4 == PROTO_AGE4_MAX, "UINT32_MAX clamps age4 to 15");
+
+    rec.age4 = 1U;
+    check(!proto_record_advance_age(&rec, UINT32_MAX),
+          "UINT32_MAX from 1 expires overflow-safely");
+    check(rec.age4 == PROTO_AGE4_MAX, "UINT32_MAX from 1 clamps age4 to 15");
+}
+
 int main(void)
 {
     test_crc16_ccitt();
@@ -187,6 +340,9 @@ int main(void)
     test_clamp_phase_err_ticks();
     test_peek_frame_type();
     test_le_helpers();
+    test_seq12_age4();
+    test_record_codec();
+    test_record_advance_age();
 
     printf("proto_v3_test: PASS\n");
     return EXIT_SUCCESS;
