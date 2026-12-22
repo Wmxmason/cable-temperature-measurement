@@ -1,0 +1,121 @@
+$ErrorActionPreference = "Stop"
+
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+$GccExe = "C:\mingw64\bin\gcc.exe"
+$ArmclExe = "C:\ti\ti-cgt-arm_18.12.5.LTS\bin\armcl.exe"
+$SdkRoot = "C:\ti\simplelink_cc13x0_sdk_4_20_02_07"
+$CompilerOpt = "D:\cable temperature measurement\tirtos_builds_CC1310_LAUNCHXL_release_ccs\Debug\configPkg\compiler.opt"
+$PythonExe = "python"
+
+$HostBinDir = Join-Path $env:TEMP "ctm_host_tests"
+$ArmObjDir = Join-Path $env:TEMP "ctm_arm_check"
+
+New-Item -ItemType Directory -Force -Path $HostBinDir | Out-Null
+New-Item -ItemType Directory -Force -Path $ArmObjDir | Out-Null
+
+function Invoke-Checked {
+    param(
+        [string]$Label,
+        [string]$FilePath,
+        [string[]]$Arguments
+    )
+
+    Write-Host "=== $Label ==="
+    $output = & $FilePath @Arguments 2>&1
+    $exitCode = $LASTEXITCODE
+    if ($output) {
+        $output | ForEach-Object { Write-Host $_ }
+    }
+    if ($exitCode -ne 0) {
+        throw "$Label failed with exit code $exitCode"
+    }
+    return ($output -join "`n")
+}
+
+# 1. 80-column trailing comment check
+[void](Invoke-Checked -Label "Style Check (80-col trailing comments)" -FilePath $PythonExe -Arguments @(
+    (Join-Path $RepoRoot "tests\check_style_80col.py")
+))
+
+# 2. Host GCC (-std=c99 -Wall -Wextra -Werror) unit and simulation tests
+$GccCommonFlags = @("-std=c99", "-Wall", "-Wextra", "-Werror")
+
+$NtcCurveExe = Join-Path $HostBinDir "ctm_ntc_curve_test.exe"
+[void](Invoke-Checked -Label "Build ntc_curve_test" -FilePath $GccExe -Arguments (
+    $GccCommonFlags + @(
+        "-I", (Join-Path $RepoRoot "Core\Inc"),
+        (Join-Path $RepoRoot "tests\ntc_curve_test.c"),
+        (Join-Path $RepoRoot "Core\Src\ntc_curve.c"),
+        "-lm", "-o", $NtcCurveExe
+    )
+))
+[void](Invoke-Checked -Label "Run ntc_curve_test" -FilePath $NtcCurveExe -Arguments @())
+
+$NtcDriverExe = Join-Path $HostBinDir "ctm_ntc_driver_test.exe"
+[void](Invoke-Checked -Label "Build ntc_driver_test" -FilePath $GccExe -Arguments (
+    $GccCommonFlags + @(
+        "-I", (Join-Path $RepoRoot "tests\stubs"),
+        "-I", (Join-Path $RepoRoot "Driver\Inc"),
+        "-I", (Join-Path $RepoRoot "Core\Inc"),
+        (Join-Path $RepoRoot "tests\ntc_driver_test.c"),
+        (Join-Path $RepoRoot "Driver\Src\ntc.c"),
+        (Join-Path $RepoRoot "Core\Src\ntc_curve.c"),
+        "-lm", "-o", $NtcDriverExe
+    )
+))
+foreach ($scenario in @("normal", "average", "ntc-open", "supply-open", "pin-open")) {
+    [void](Invoke-Checked -Label "Run ntc_driver_test ($scenario)" -FilePath $NtcDriverExe -Arguments @($scenario))
+}
+
+# 3. TI armcl 18.12.5.LTS Cortex-M3 cross-compile check (zero warnings)
+$ArmSources = @()
+foreach ($dir in @("Core\Src", "Driver\Src", "Tasks\Src", "Middlewares\Proto\Src", "Middlewares\Relay\Src")) {
+    $fullDir = Join-Path $RepoRoot $dir
+    if (Test-Path $fullDir) {
+        $ArmSources += Get-ChildItem -Path $fullDir -Filter "*.c" | Sort-Object Name | ForEach-Object { $_.FullName }
+    }
+}
+
+$ArmIncludes = @(
+    $RepoRoot,
+    (Join-Path $RepoRoot "Core\Inc"),
+    (Join-Path $RepoRoot "Bsp\Inc"),
+    (Join-Path $RepoRoot "Driver\Inc"),
+    (Join-Path $RepoRoot "System\Inc"),
+    (Join-Path $SdkRoot "source"),
+    (Join-Path $SdkRoot "source\ti\posix\ccs"),
+    "C:\ti\ti-cgt-arm_18.12.5.LTS\include"
+)
+foreach ($mwInc in @("Middlewares\Proto\Inc", "Middlewares\Relay\Inc")) {
+    $fullInc = Join-Path $RepoRoot $mwInc
+    if (Test-Path $fullInc) {
+        $ArmIncludes += $fullInc
+    }
+}
+
+$ArmArgs = @(
+    "-mv7M3", "--code_state=16", "--float_support=vfplib", "-me"
+)
+foreach ($inc in $ArmIncludes) {
+    $ArmArgs += "--include_path=$inc"
+}
+$ArmArgs += @(
+    "--define=DeviceFamily_CC13X0",
+    "-g",
+    "--diag_warning=225",
+    "--diag_warning=255",
+    "--diag_wrap=off",
+    "--display_error_number",
+    "--gen_func_subsections=on",
+    "--preproc_with_compile",
+    "--obj_directory=$ArmObjDir",
+    "--cmd_file=$CompilerOpt"
+)
+$ArmArgs += $ArmSources
+
+$armOutput = Invoke-Checked -Label "TI armcl Cross-Compile Check ($($ArmSources.Count) files)" -FilePath $ArmclExe -Arguments $ArmArgs
+if ($armOutput -match "(?i)\bwarning\s*#") {
+    throw "TI armcl emitted compiler warnings; zero warnings required."
+}
+
+Write-Host "ALL CHECKS PASSED."

@@ -29,4 +29,4 @@ ntc_status_t ntc_read(int32_t *temperature_centi_c);
 /* 可选返回同批采样的平均电压和原始码范围，失败时不更新输出。 */
 ntc_status_t ntc_read_with_stats(int32_t *temperature_centi_c, ntc_sample_stats_t *stats);
 
-#endif /* NTC_H */
+#endif                                                                         /* NTC_H */
