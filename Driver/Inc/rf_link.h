@@ -4,8 +4,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define RF_LINK_CHANNEL_COUNT  4U                                              /* 0:433.20, 1:433.60, 2:434.00, 3:434.40 MHz */
-#define RF_LINK_MAX_PAYLOAD    64U
+#define RF_LINK_CHANNEL_COUNT     4U                                           /* 0:433.20, 1:433.60, 2:434.00, 3:434.40 MHz */
+#define RF_LINK_MAX_PAYLOAD       64U
+#define RF_LINK_RAT_TICKS_PER_MS  4000U                                        /* 4 MHz RAT: 4000 ticks/ms */
 
 /**
  * @brief 初始化射频驱动并配置接收数据队列
@@ -50,6 +51,15 @@ bool rf_link_send(const uint8_t *payload,
                   uint8_t len);
 
 /**
+ * @brief 读取当前 4 MHz RAT（Radio Timer）计数器值
+ *
+ * 射频核激活时直接读取硬件 RAT；射频休眠时由 TI RF 驱动基于 AON RTC 同步换算。
+ *
+ * @return 当前 4 MHz RAT 计数器值（32 位回绕）
+ */
+uint32_t rf_link_get_rat_time(void);
+
+/**
  * @brief 在指定超时时间内阻塞接收一帧合法射频数据包
  *
  * 射频核自动丢弃 CRC 错误帧，直到收到有效帧或超时返回。
@@ -64,5 +74,24 @@ int rf_link_recv(uint8_t *buf,
                  uint8_t max_len,
                  uint32_t timeout_ms,
                  int8_t *rssi_dbm);
+
+/**
+ * @brief 在指定超时时间内阻塞接收一帧射频数据包并提取 SFD 硬件时间戳
+ *
+ * 射频核自动丢弃 CRC 错误帧，并在同步字（SFD）结束时刻锁存 4 MHz RAT 时间戳；
+ * 返回值语义与 rf_link_recv() 完全一致。
+ *
+ * @param buf             接收有效载荷的输出缓冲区指针，不可为 NULL
+ * @param max_len         输出缓冲区最大容量（字节），须大于 0
+ * @param timeout_ms      接收超时时间（毫秒），范围 1 ~ 500000
+ * @param rssi_dbm        可选输出参数，返回本帧 RSSI（dBm），不需要时可传 NULL
+ * @param rx_sfd_rat_tick 可选输出参数，返回同步字结束时刻 4 MHz RAT 戳，可传 NULL
+ * @return >0 实际接收到的有效载荷字节数；0 接收超时；-1 参数非法、缓冲不足或接收异常
+ */
+int rf_link_recv_ts(uint8_t *buf,
+                    uint8_t max_len,
+                    uint32_t timeout_ms,
+                    int8_t *rssi_dbm,
+                    uint32_t *rx_sfd_rat_tick);
 
 #endif                                                                         /* RF_LINK_H */

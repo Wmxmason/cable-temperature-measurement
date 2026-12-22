@@ -10,10 +10,13 @@
 #include "smartrf_settings.h"
 
 #define RF_LINK_NUM_DATA_ENTRIES    2U
-/* 数据项附加字节：1B 长度头(bIncludeHdr) + 1B RSSI(bAppendRssi) + 1B 状态(bAppendStatus)。 */
-#define RF_LINK_NUM_APPENDED_BYTES  3U
-/* 4 MHz RAT 时钟：1 ms = 4000 ticks；上限 500 s 以避免 32 位乘法溢出及跨半量程。 */
-#define RF_LINK_RAT_TICKS_PER_MS    4000U
+/*
+ * 数据项附加字节：1B 长度头(bIncludeHdr) + 1B RSSI(bAppendRssi) +
+ * 4B RAT 时间戳(bAppendTimestamp) + 1B 状态(bAppendStatus)，
+ * 按 TI CC13x0 TRM 顺序排列且 bIncludeCrc = 0U。
+ */
+#define RF_LINK_NUM_APPENDED_BYTES  7U
+/* 上限 500 s 以避免 32 位乘法溢出及跨半量程（RAT 换算宏见 rf_link.h）。 */
 #define RF_LINK_MAX_TIMEOUT_MS      500000U
 
 typedef struct
@@ -32,6 +35,7 @@ static const rf_link_channel_t rf_link_channels[RF_LINK_CHANNEL_COUNT] = {
 static RF_Object rf_object;
 static RF_Handle rf_handle;
 static dataQueue_t rx_data_queue;
+static rfc_propRxOutput_t rx_output;
 
 /* RF Core 要求接收数据项缓冲区按 4 字节对齐。 */
 #if defined(__TI_COMPILER_VERSION__)
@@ -53,6 +57,120 @@ static uint8_t rx_data_entry_buffer[RF_QUEUE_DATA_ENTRY_BUFFER_SIZE(RF_LINK_NUM_
 #error "Unsupported compiler"
 #endif
 
+static uint32_t rf_link_read_u32_le(const uint8_t *src)
+{
+    return ((uint32_t)src[0]) |
+           ((uint32_t)src[1] << 8U) |
+           ((uint32_t)src[2] << 16U) |
+           ((uint32_t)src[3] << 24U);
+}
+
+static void rf_link_drain_finished_entries(void)
+{
+    uint8_t i;
+    rfc_dataEntryGeneral_t *entry;
+
+    for (i = 0U; i < RF_LINK_NUM_DATA_ENTRIES; i++)
+    {
+        entry = RFQueue_getDataEntry();
+        if (entry != NULL &&
+            (entry->status == DATA_ENTRY_FINISHED ||
+             entry->status == DATA_ENTRY_UNFINISHED))
+        {
+            (void)RFQueue_nextEntry();
+        }
+        else
+        {
+            break;
+        }
+    }
+}
+
+static int rf_link_extract_rx_entry(uint8_t *buf,
+                                    uint8_t max_len,
+                                    int8_t *rssi_dbm,
+                                    uint32_t *rx_sfd_rat_tick)
+{
+    rfc_dataEntryGeneral_t *entry;
+    const uint8_t *data;
+    uint8_t pkt_len;
+
+    entry = RFQueue_getDataEntry();
+    if (entry == NULL || entry->status != DATA_ENTRY_FINISHED)
+    {
+        return -1;
+    }
+
+    data = (const uint8_t *)&entry->data;
+    pkt_len = data[0];
+    if (pkt_len > RF_LINK_MAX_PAYLOAD || pkt_len > max_len)
+    {
+        (void)RFQueue_nextEntry();
+        return -1;
+    }
+
+    if (pkt_len > 0U)
+    {
+        memcpy(buf,
+               &data[1],
+               pkt_len);
+    }
+
+    if (rssi_dbm != NULL)
+    {
+        *rssi_dbm = (int8_t)data[1U + pkt_len];
+    }
+
+    if (rx_sfd_rat_tick != NULL)
+    {
+        *rx_sfd_rat_tick = rf_link_read_u32_le(&data[2U + pkt_len]);
+    }
+
+    (void)RFQueue_nextEntry();
+    return (int)pkt_len;
+}
+
+static int rf_link_finish_rx_cmd(uint16_t status,
+                                 uint8_t *buf,
+                                 uint8_t max_len,
+                                 int8_t *rssi_dbm,
+                                 uint32_t *rx_sfd_rat_tick)
+{
+    rfc_dataEntryGeneral_t *entry;
+
+    if (status == PROP_DONE_OK)
+    {
+        return rf_link_extract_rx_entry(buf,
+                                        max_len,
+                                        rssi_dbm,
+                                        rx_sfd_rat_tick);
+    }
+
+    if (status == PROP_DONE_ENDED)
+    {
+        entry = RFQueue_getDataEntry();
+        if (entry != NULL && entry->status == DATA_ENTRY_FINISHED)
+        {
+            return rf_link_extract_rx_entry(buf,
+                                            max_len,
+                                            rssi_dbm,
+                                            rx_sfd_rat_tick);
+        }
+
+        rf_link_drain_finished_entries();
+        return 0;
+    }
+
+    if (status == PROP_DONE_RXTIMEOUT)
+    {
+        rf_link_drain_finished_entries();
+        return 0;
+    }
+
+    rf_link_drain_finished_entries();
+    return -1;
+}
+
 bool rf_link_init(void)
 {
     RF_Params rf_params;
@@ -72,13 +190,18 @@ bool rf_link_init(void)
         return false;
     }
 
+    memset(&rx_output,
+           0,
+           sizeof(rx_output));
+
     RF_cmdPropRx.pQueue = &rx_data_queue;
+    RF_cmdPropRx.pOutput = (uint8_t *)&rx_output;
     RF_cmdPropRx.rxConf.bAutoFlushIgnored = 1U;
     RF_cmdPropRx.rxConf.bAutoFlushCrcErr = 1U;
     RF_cmdPropRx.rxConf.bIncludeHdr = 1U;
     RF_cmdPropRx.rxConf.bIncludeCrc = 0U;
     RF_cmdPropRx.rxConf.bAppendRssi = 1U;
-    RF_cmdPropRx.rxConf.bAppendTimestamp = 0U;
+    RF_cmdPropRx.rxConf.bAppendTimestamp = 1U;
     RF_cmdPropRx.rxConf.bAppendStatus = 1U;
     RF_cmdPropRx.pktConf.bRepeatOk = 0U;
     RF_cmdPropRx.pktConf.bRepeatNok = 1U;
@@ -142,6 +265,9 @@ bool rf_link_send(const uint8_t *payload,
     }
 
     RF_cmdPropTx.status = 0U;
+    RF_cmdPropTx.pNextOp = NULL;
+    RF_cmdPropTx.condition.rule = COND_NEVER;
+    RF_cmdPropTx.pktConf.bFsOff = 0U;
     RF_cmdPropTx.pktLen = len;
     RF_cmdPropTx.pPkt = (uint8_t *)payload;
     RF_cmdPropTx.startTrigger.triggerType = TRIG_NOW;
@@ -155,26 +281,34 @@ bool rf_link_send(const uint8_t *payload,
     return (RF_cmdPropTx.status == PROP_DONE_OK);
 }
 
-int rf_link_recv(uint8_t *buf,
-                 uint8_t max_len,
-                 uint32_t timeout_ms,
-                 int8_t *rssi_dbm)
+uint32_t rf_link_get_rat_time(void)
 {
-    rfc_dataEntryGeneral_t *entry;
-    const uint8_t *data;
-    uint8_t pkt_len;
-    uint16_t status;
+    return RF_getCurrentTime();
+}
 
+int rf_link_recv_ts(uint8_t *buf,
+                    uint8_t max_len,
+                    uint32_t timeout_ms,
+                    int8_t *rssi_dbm,
+                    uint32_t *rx_sfd_rat_tick)
+{
     if (rf_handle == NULL || buf == NULL || max_len == 0U ||
         timeout_ms == 0U || timeout_ms > RF_LINK_MAX_TIMEOUT_MS)
     {
         return -1;
     }
 
+    rf_link_drain_finished_entries();
+
     RF_cmdPropRx.status = 0U;
+    RF_cmdPropRx.pNextOp = NULL;
+    RF_cmdPropRx.condition.rule = COND_NEVER;
+    RF_cmdPropRx.pktConf.bFsOff = 0U;
     RF_cmdPropRx.startTrigger.triggerType = TRIG_NOW;
+    RF_cmdPropRx.startTrigger.pastTrig = 0U;
     RF_cmdPropRx.endTrigger.triggerType = TRIG_REL_START;
     RF_cmdPropRx.endTime = timeout_ms * RF_LINK_RAT_TICKS_PER_MS;
+    RF_cmdPropRx.pOutput = (uint8_t *)&rx_output;
 
     (void)RF_runCmd(rf_handle,
                     (RF_Op *)&RF_cmdPropRx,
@@ -182,49 +316,21 @@ int rf_link_recv(uint8_t *buf,
                     NULL,
                     0U);
 
-    status = RF_cmdPropRx.status;
-    if (status == PROP_DONE_OK)
-    {
-        entry = RFQueue_getDataEntry();
-        if (entry == NULL || entry->status != DATA_ENTRY_FINISHED)
-        {
-            return -1;
-        }
+    return rf_link_finish_rx_cmd(RF_cmdPropRx.status,
+                                 buf,
+                                 max_len,
+                                 rssi_dbm,
+                                 rx_sfd_rat_tick);
+}
 
-        data = (const uint8_t *)&entry->data;
-        pkt_len = data[0];
-        if (pkt_len > RF_LINK_MAX_PAYLOAD || pkt_len > max_len)
-        {
-            (void)RFQueue_nextEntry();
-            return -1;
-        }
-
-        if (pkt_len > 0U)
-        {
-            memcpy(buf,
-                   &data[1],
-                   pkt_len);
-        }
-
-        if (rssi_dbm != NULL)
-        {
-            *rssi_dbm = (int8_t)data[1U + pkt_len];
-        }
-
-        (void)RFQueue_nextEntry();
-        return (int)pkt_len;
-    }
-
-    if (status == PROP_DONE_RXTIMEOUT)
-    {
-        return 0;
-    }
-
-    entry = RFQueue_getDataEntry();
-    if (entry != NULL && entry->status == DATA_ENTRY_FINISHED)
-    {
-        (void)RFQueue_nextEntry();
-    }
-
-    return -1;
+int rf_link_recv(uint8_t *buf,
+                 uint8_t max_len,
+                 uint32_t timeout_ms,
+                 int8_t *rssi_dbm)
+{
+    return rf_link_recv_ts(buf,
+                           max_len,
+                           timeout_ms,
+                           rssi_dbm,
+                           NULL);
 }
