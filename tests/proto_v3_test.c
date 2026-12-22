@@ -550,6 +550,303 @@ static void test_s_ack_codec(void)
           "S_ACK sentinel unchanged on bad args");
 }
 
+static void test_area_bcn_codec(void)
+{
+    static const uint8_t expected[PROTO_AREA_BCN_LEN] =
+    {
+        0x41U, 0x34U, 0x12U, 0x78U, 0x56U,
+        0xFFU, 0x01U, 0x07U, 0x0CU, 0xCDU, 0xABU
+    };
+    proto_area_bcn_t src;
+    proto_area_bcn_t dst;
+    proto_area_bcn_t sentinel;
+    uint8_t wire[PROTO_AREA_BCN_LEN];
+    uint8_t bad[PROTO_AREA_BCN_LEN];
+    uint8_t permit;
+
+    memset(&sentinel, 0x5A, sizeof(sentinel));
+    src.join_permit = true;
+    src.area_id = 0x1234U;
+    src.sf_idx_epoch = 0x5678U;
+    src.occupied_mask = PROTO_OCCUPIED_MASK_ALL;
+    src.sched_ver = 0x07U;
+    src.free_l2_offset = 0x0CU;
+    src.rtc_stamp = 0xABCDU;
+
+    check(proto_encode_area_bcn(&src, wire, sizeof(wire)) == PROTO_AREA_BCN_LEN,
+          "encode AREA_BCN len 11");
+    check(memcmp(wire, expected, PROTO_AREA_BCN_LEN) == 0,
+          "AREA_BCN wire bytes match LE layout");
+
+    for (permit = 0U; permit < 2U; permit++)
+    {
+        src.join_permit = (permit != 0U);
+        src.occupied_mask = (permit != 0U) ? PROTO_OCCUPIED_MASK_ALL : 0U;
+        check(proto_encode_area_bcn(&src, wire, sizeof(wire)) ==
+              PROTO_AREA_BCN_LEN, "encode AREA_BCN permit sweep");
+        memset(&dst, 0, sizeof(dst));
+        check(proto_decode_area_bcn(wire, sizeof(wire), &dst),
+              "decode AREA_BCN valid");
+        check(dst.join_permit == src.join_permit, "AREA_BCN join_permit");
+        check(dst.area_id == src.area_id, "AREA_BCN area_id");
+        check(dst.sf_idx_epoch == src.sf_idx_epoch, "AREA_BCN sf_idx_epoch");
+        check(dst.occupied_mask == src.occupied_mask, "AREA_BCN occupied_mask");
+        check(dst.sched_ver == src.sched_ver, "AREA_BCN sched_ver");
+        check(dst.free_l2_offset == src.free_l2_offset,
+              "AREA_BCN free_l2_offset");
+        check(dst.rtc_stamp == src.rtc_stamp, "AREA_BCN rtc_stamp");
+    }
+
+    /* 拒绝错误帧类型、非零保留位 [4:1] 与越界 occupied_mask。 */
+    memcpy(bad, expected, sizeof(bad));
+    bad[0] = (uint8_t)((PROTO_FRAME_JOIN_REQ << PROTO_FRAME_TYPE_SHIFT) | 1U);
+    dst = sentinel;
+    check(!proto_decode_area_bcn(bad, sizeof(bad), &dst),
+          "AREA_BCN rejects wrong frame type");
+    check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+          "AREA_BCN sentinel unchanged on wrong type");
+
+    memcpy(bad, expected, sizeof(bad));
+    bad[0] |= (uint8_t)(1U << PROTO_SLOT_ID_SHIFT);
+    dst = sentinel;
+    check(!proto_decode_area_bcn(bad, sizeof(bad), &dst),
+          "AREA_BCN rejects nonzero reserved bits");
+    check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+          "AREA_BCN sentinel unchanged on reserved bits");
+
+    memcpy(bad, expected, sizeof(bad));
+    proto_put_u16_le(&bad[5], 0x0200U);
+    dst = sentinel;
+    check(!proto_decode_area_bcn(bad, sizeof(bad), &dst),
+          "AREA_BCN decode rejects occupied_mask=0x0200");
+    check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+          "AREA_BCN sentinel unchanged on bad occupied_mask");
+
+    check(proto_encode_area_bcn(NULL, wire, sizeof(wire)) == 0U,
+          "AREA_BCN encode rejects NULL frame");
+    check(proto_encode_area_bcn(&src, NULL, sizeof(wire)) == 0U,
+          "AREA_BCN encode rejects NULL buf");
+    check(proto_encode_area_bcn(&src, wire, PROTO_AREA_BCN_LEN - 1U) == 0U,
+          "AREA_BCN encode rejects short buf");
+    src.occupied_mask = 0x0200U;
+    check(proto_encode_area_bcn(&src, wire, sizeof(wire)) == 0U,
+          "AREA_BCN encode rejects occupied_mask=0x0200");
+
+    dst = sentinel;
+    check(!proto_decode_area_bcn(NULL, PROTO_AREA_BCN_LEN, &dst),
+          "AREA_BCN decode rejects NULL buf");
+    check(!proto_decode_area_bcn(wire, PROTO_AREA_BCN_LEN, NULL),
+          "AREA_BCN decode rejects NULL frame");
+    check(!proto_decode_area_bcn(wire, PROTO_AREA_BCN_LEN - 1U, &dst),
+          "AREA_BCN decode rejects short len");
+    check(!proto_decode_area_bcn(wire, PROTO_AREA_BCN_LEN + 1U, &dst),
+          "AREA_BCN decode rejects long len");
+    check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+          "AREA_BCN sentinel unchanged on bad args");
+}
+
+static void test_join_req_codec(void)
+{
+    static const uint8_t expected[PROTO_JOIN_REQ_LEN] =
+    {
+        0x61U, 0x11U, 0x22U, 0x33U, 0x44U
+    };
+    proto_join_req_t src;
+    proto_join_req_t dst;
+    proto_join_req_t sentinel;
+    uint8_t wire[PROTO_JOIN_REQ_LEN];
+    uint8_t bad[PROTO_JOIN_REQ_LEN];
+    uint8_t rejoin;
+
+    memset(&sentinel, 0xA5, sizeof(sentinel));
+    src.is_rejoin = true;
+    src.target_area_id = 0x2211U;
+    src.sensor_id = 0x4433U;
+
+    check(proto_encode_join_req(&src, wire, sizeof(wire)) == PROTO_JOIN_REQ_LEN,
+          "encode JOIN_REQ len 5");
+    check(memcmp(wire, expected, PROTO_JOIN_REQ_LEN) == 0,
+          "JOIN_REQ wire bytes match LE layout");
+
+    for (rejoin = 0U; rejoin < 2U; rejoin++)
+    {
+        src.is_rejoin = (rejoin != 0U);
+        check(proto_encode_join_req(&src, wire, sizeof(wire)) ==
+              PROTO_JOIN_REQ_LEN, "encode JOIN_REQ flag sweep");
+        memset(&dst, 0, sizeof(dst));
+        check(proto_decode_join_req(wire, sizeof(wire), &dst),
+              "decode JOIN_REQ valid");
+        check(dst.is_rejoin == src.is_rejoin, "JOIN_REQ is_rejoin");
+        check(dst.target_area_id == src.target_area_id,
+              "JOIN_REQ target_area_id");
+        check(dst.sensor_id == src.sensor_id, "JOIN_REQ sensor_id");
+    }
+
+    memcpy(bad, expected, sizeof(bad));
+    bad[0] = (uint8_t)((PROTO_FRAME_JOIN_RSP << PROTO_FRAME_TYPE_SHIFT) | 1U);
+    dst = sentinel;
+    check(!proto_decode_join_req(bad, sizeof(bad), &dst),
+          "JOIN_REQ rejects wrong frame type");
+    check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+          "JOIN_REQ sentinel unchanged on wrong type");
+
+    memcpy(bad, expected, sizeof(bad));
+    bad[0] |= (uint8_t)(2U << PROTO_SLOT_ID_SHIFT);
+    dst = sentinel;
+    check(!proto_decode_join_req(bad, sizeof(bad), &dst),
+          "JOIN_REQ rejects nonzero reserved bits");
+    check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+          "JOIN_REQ sentinel unchanged on reserved bits");
+
+    check(proto_encode_join_req(NULL, wire, sizeof(wire)) == 0U,
+          "JOIN_REQ encode rejects NULL frame");
+    check(proto_encode_join_req(&src, NULL, sizeof(wire)) == 0U,
+          "JOIN_REQ encode rejects NULL buf");
+    check(proto_encode_join_req(&src, wire, PROTO_JOIN_REQ_LEN - 1U) == 0U,
+          "JOIN_REQ encode rejects short buf");
+
+    dst = sentinel;
+    check(!proto_decode_join_req(NULL, PROTO_JOIN_REQ_LEN, &dst),
+          "JOIN_REQ decode rejects NULL buf");
+    check(!proto_decode_join_req(wire, PROTO_JOIN_REQ_LEN, NULL),
+          "JOIN_REQ decode rejects NULL frame");
+    check(!proto_decode_join_req(wire, PROTO_JOIN_REQ_LEN - 1U, &dst),
+          "JOIN_REQ decode rejects short len");
+    check(!proto_decode_join_req(wire, PROTO_JOIN_REQ_LEN + 1U, &dst),
+          "JOIN_REQ decode rejects long len");
+    check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+          "JOIN_REQ sentinel unchanged on bad args");
+}
+
+static void test_join_rsp_codec(void)
+{
+    static const uint8_t expected_accept[PROTO_JOIN_RSP_LEN] =
+    {
+        0x91U, 0x02U, 0x01U, 0x04U, 0x03U, 0x1AU, 0x03U, 0x50U, 0xFBU
+    };
+    proto_join_rsp_t src;
+    proto_join_rsp_t dst;
+    proto_join_rsp_t sentinel;
+    uint8_t wire[PROTO_JOIN_RSP_LEN];
+    uint8_t bad[PROTO_JOIN_RSP_LEN];
+
+    memset(&sentinel, 0x3C, sizeof(sentinel));
+    src.slot_id = 8U;
+    src.accepted = true;
+    src.area_id = 0x0102U;
+    src.sensor_id = 0x0304U;
+    src.sf_nom = 26U;
+    src.local_ch = 3U;
+    src.phase_err_ticks = -1200;
+
+    check(proto_encode_join_rsp(&src, wire, sizeof(wire)) == PROTO_JOIN_RSP_LEN,
+          "encode JOIN_RSP accepted len 9");
+    check(memcmp(wire, expected_accept, PROTO_JOIN_RSP_LEN) == 0,
+          "JOIN_RSP wire bytes match LE layout");
+
+    memset(&dst, 0, sizeof(dst));
+    check(proto_decode_join_rsp(wire, sizeof(wire), &dst),
+          "decode JOIN_RSP accepted");
+    check(dst.slot_id == 8U, "JOIN_RSP slot_id");
+    check(dst.accepted, "JOIN_RSP accepted flag");
+    check(dst.area_id == 0x0102U, "JOIN_RSP area_id");
+    check(dst.sensor_id == 0x0304U, "JOIN_RSP sensor_id");
+    check(dst.sf_nom == 26U, "JOIN_RSP sf_nom");
+    check(dst.local_ch == 3U, "JOIN_RSP local_ch");
+    check(dst.phase_err_ticks == -1200, "JOIN_RSP phase_err_ticks");
+
+    /* 拒绝响应（accepted=false）允许非配对占位字段。 */
+    src.slot_id = 0U;
+    src.accepted = false;
+    src.sf_nom = 0xFFU;
+    src.local_ch = 0xFFU;
+    src.phase_err_ticks = 0;
+    check(proto_encode_join_rsp(&src, wire, sizeof(wire)) == PROTO_JOIN_RSP_LEN,
+          "encode JOIN_RSP rejected");
+    memset(&dst, 0xFF, sizeof(dst));
+    check(proto_decode_join_rsp(wire, sizeof(wire), &dst),
+          "decode JOIN_RSP rejected");
+    check(!dst.accepted, "JOIN_RSP rejected flag");
+    check(dst.slot_id == 0U, "JOIN_RSP rejected slot_id");
+    check(dst.sf_nom == 0xFFU, "JOIN_RSP rejected sf_nom preserved");
+    check(dst.local_ch == 0xFFU, "JOIN_RSP rejected local_ch preserved");
+
+    /* accepted=true 时越界 slot_id/sf_nom/local_ch 在编解码两端均须拒绝。 */
+    src.accepted = true;
+    src.slot_id = 9U;
+    src.sf_nom = 0U;
+    src.local_ch = 0U;
+    check(proto_encode_join_rsp(&src, wire, sizeof(wire)) == 0U,
+          "JOIN_RSP encode rejects accepted slot_id=9");
+
+    src.slot_id = 0U;
+    src.sf_nom = 30U;
+    check(proto_encode_join_rsp(&src, wire, sizeof(wire)) == 0U,
+          "JOIN_RSP encode rejects accepted sf_nom=30");
+
+    src.sf_nom = 0U;
+    src.local_ch = 4U;
+    check(proto_encode_join_rsp(&src, wire, sizeof(wire)) == 0U,
+          "JOIN_RSP encode rejects accepted local_ch=4");
+
+    src.accepted = false;
+    src.slot_id = 16U;
+    check(proto_encode_join_rsp(&src, wire, sizeof(wire)) == 0U,
+          "JOIN_RSP encode rejects rejected slot_id=16");
+
+    memcpy(bad, expected_accept, sizeof(bad));
+    bad[0] = (uint8_t)((PROTO_FRAME_AREA_BCN << PROTO_FRAME_TYPE_SHIFT) | 1U);
+    dst = sentinel;
+    check(!proto_decode_join_rsp(bad, sizeof(bad), &dst),
+          "JOIN_RSP decode rejects wrong type");
+    check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+          "JOIN_RSP sentinel unchanged on wrong type");
+
+    memcpy(bad, expected_accept, sizeof(bad));
+    bad[0] = (uint8_t)((PROTO_FRAME_JOIN_RSP << PROTO_FRAME_TYPE_SHIFT) |
+                       (9U << PROTO_SLOT_ID_SHIFT) | 1U);
+    dst = sentinel;
+    check(!proto_decode_join_rsp(bad, sizeof(bad), &dst),
+          "JOIN_RSP decode rejects accepted slot_id=9");
+    check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+          "JOIN_RSP sentinel unchanged on bad slot_id");
+
+    memcpy(bad, expected_accept, sizeof(bad));
+    bad[5] = 30U;
+    dst = sentinel;
+    check(!proto_decode_join_rsp(bad, sizeof(bad), &dst),
+          "JOIN_RSP decode rejects accepted sf_nom=30");
+    check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+          "JOIN_RSP sentinel unchanged on bad sf_nom");
+
+    memcpy(bad, expected_accept, sizeof(bad));
+    bad[6] = 4U;
+    dst = sentinel;
+    check(!proto_decode_join_rsp(bad, sizeof(bad), &dst),
+          "JOIN_RSP decode rejects accepted local_ch=4");
+    check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+          "JOIN_RSP sentinel unchanged on bad local_ch");
+
+    check(proto_encode_join_rsp(NULL, wire, sizeof(wire)) == 0U,
+          "JOIN_RSP encode rejects NULL frame");
+    check(proto_encode_join_rsp(&src, NULL, sizeof(wire)) == 0U,
+          "JOIN_RSP encode rejects NULL buf");
+    check(proto_encode_join_rsp(&src, wire, PROTO_JOIN_RSP_LEN - 1U) == 0U,
+          "JOIN_RSP encode rejects short buf");
+
+    dst = sentinel;
+    check(!proto_decode_join_rsp(NULL, PROTO_JOIN_RSP_LEN, &dst),
+          "JOIN_RSP decode rejects NULL buf");
+    check(!proto_decode_join_rsp(wire, PROTO_JOIN_RSP_LEN, NULL),
+          "JOIN_RSP decode rejects NULL frame");
+    check(!proto_decode_join_rsp(wire, PROTO_JOIN_RSP_LEN - 1U, &dst),
+          "JOIN_RSP decode rejects short len");
+    check(!proto_decode_join_rsp(wire, PROTO_JOIN_RSP_LEN + 1U, &dst),
+          "JOIN_RSP decode rejects long len");
+    check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+          "JOIN_RSP sentinel unchanged on bad args");
+}
+
 int main(void)
 {
     test_crc16_ccitt();
@@ -562,6 +859,9 @@ int main(void)
     test_record_advance_age();
     test_s_data_codec();
     test_s_ack_codec();
+    test_area_bcn_codec();
+    test_join_req_codec();
+    test_join_rsp_codec();
 
     printf("proto_v3_test: PASS\n");
     return EXIT_SUCCESS;

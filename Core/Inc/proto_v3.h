@@ -31,6 +31,10 @@
 #define PROTO_SLOT_ID_SHIFT         1U                                         /* FrameCtrl 槽位号左移位 */
 #define PROTO_SLOT_ID_MASK          0x0FU                                      /* FrameCtrl 槽位号 4 位掩码 */
 #define PROTO_FLAG_BIT0_MASK        0x01U                                      /* FrameCtrl bit0 标志掩码 */
+#define PROTO_AREA_BCN_LEN          11U                                        /* AREA_BCN 载荷长度（字节） */
+#define PROTO_JOIN_REQ_LEN          5U                                         /* JOIN_REQ 载荷长度（字节） */
+#define PROTO_JOIN_RSP_LEN          9U                                         /* JOIN_RSP 载荷长度（字节） */
+#define PROTO_OCCUPIED_MASK_ALL     0x01FFU                                    /* 9 槽位全占满掩码（bit0..8） */
 
 /**
  * @brief V3.0 帧类型枚举（对应 FrameCtrl 字节 bit[7:5]）。
@@ -258,5 +262,121 @@ size_t proto_encode_s_ack(const proto_s_ack_t *frame,
  * @return 校验通过且解码成功返回 true，否则返回 false。
  */
 bool proto_decode_s_ack(const uint8_t *buf, size_t len, proto_s_ack_t *frame);
+
+/**
+ * @brief 区域信标帧 AREA_BCN（11 字节 RF 载荷）。
+ */
+typedef struct
+{
+    bool join_permit;                                                          /* 1=允许新传感器入网 */
+    uint16_t area_id;                                                          /* 区域中继编号 */
+    uint16_t sf_idx_epoch;                                                     /* 超帧序号/纪元 */
+    uint16_t occupied_mask;                                                    /* 已占槽位掩码（bit0..8） */
+    uint8_t sched_ver;                                                         /* 当前排程版本号 */
+    uint8_t free_l2_offset;                                                    /* 下一空闲 L2 超帧偏移 */
+    uint16_t rtc_stamp;                                                        /* 中继粗时标 */
+} proto_area_bcn_t;
+
+/**
+ * @brief 传感器入网/重入网请求帧 JOIN_REQ（5 字节 RF 载荷）。
+ */
+typedef struct
+{
+    bool is_rejoin;                                                            /* 1=失步重入网，0=首次入网 */
+    uint16_t target_area_id;                                                   /* 目标最强 RSSI 中继编号 */
+    uint16_t sensor_id;                                                        /* 传感器节点编号 */
+} proto_join_req_t;
+
+/**
+ * @brief 区域中继入网响应帧 JOIN_RSP（9 字节 RF 载荷）。
+ */
+typedef struct
+{
+    uint8_t slot_id;                                                           /* 分配槽位号（0..8，拒绝时为 0） */
+    bool accepted;                                                             /* 1=接受配对，0=满额拒绝 */
+    uint16_t area_id;                                                          /* 区域中继编号 */
+    uint16_t sensor_id;                                                        /* 回显传感器节点编号 */
+    uint8_t sf_nom;                                                            /* 分配标称超帧（0..29） */
+    uint8_t local_ch;                                                          /* 分配区内信道（0..3） */
+    int16_t phase_err_ticks;                                                   /* 初始相位纠偏（0.25 us/LSB） */
+} proto_join_rsp_t;
+
+/**
+ * @brief 编码区域信标帧 AREA_BCN（11 字节）。
+ * @note 布局：[0] FrameCtrl(type=2, 0, join_permit[0]),
+ *             [1..2] area_id, [3..4] sf_idx_epoch, [5..6] occupied_mask,
+ *             [7] sched_ver, [8] free_l2_offset, [9..10] rtc_stamp（均为 LE）。
+ * @param frame   待编码帧指针（occupied_mask <= 0x01FF）。
+ * @param buf     目标缓冲区。
+ * @param max_len 目标缓冲区容量（至少 PROTO_AREA_BCN_LEN）。
+ * @return 成功返回 PROTO_AREA_BCN_LEN（11），失败返回 0。
+ */
+size_t proto_encode_area_bcn(const proto_area_bcn_t *frame,
+                             uint8_t *buf,
+                             size_t max_len);
+
+/**
+ * @brief 解码并校验区域信标帧 AREA_BCN（11 字节）。
+ * @note 校验帧类型、保留位 [4:1]==0 及 occupied_mask <= 0x01FF。
+ * @param buf   源缓冲区。
+ * @param len   源数据长度（必须等于 PROTO_AREA_BCN_LEN）。
+ * @param frame 输出帧指针；校验失败时不被修改。
+ * @return 校验通过且解码成功返回 true，否则返回 false。
+ */
+bool proto_decode_area_bcn(const uint8_t *buf,
+                           size_t len,
+                           proto_area_bcn_t *frame);
+
+/**
+ * @brief 编码传感器入网请求帧 JOIN_REQ（5 字节）。
+ * @note 布局：[0] FrameCtrl(type=3, 0, is_rejoin[0]),
+ *             [1..2] target_area_id, [3..4] sensor_id（均为 LE）。
+ * @param frame   待编码帧指针。
+ * @param buf     目标缓冲区。
+ * @param max_len 目标缓冲区容量（至少 PROTO_JOIN_REQ_LEN）。
+ * @return 成功返回 PROTO_JOIN_REQ_LEN（5），失败返回 0。
+ */
+size_t proto_encode_join_req(const proto_join_req_t *frame,
+                             uint8_t *buf,
+                             size_t max_len);
+
+/**
+ * @brief 解码并校验传感器入网请求帧 JOIN_REQ（5 字节）。
+ * @note 校验帧类型及保留位 [4:1]==0。
+ * @param buf   源缓冲区。
+ * @param len   源数据长度（必须等于 PROTO_JOIN_REQ_LEN）。
+ * @param frame 输出帧指针；校验失败时不被修改。
+ * @return 校验通过且解码成功返回 true，否则返回 false。
+ */
+bool proto_decode_join_req(const uint8_t *buf,
+                           size_t len,
+                           proto_join_req_t *frame);
+
+/**
+ * @brief 编码区域中继入网响应帧 JOIN_RSP（9 字节）。
+ * @note 布局：[0] FrameCtrl(type=4, slot_id[4:1], accepted[0]),
+ *             [1..2] area_id, [3..4] sensor_id, [5] sf_nom, [6] local_ch,
+ *             [7..8] phase_err_ticks（i16 小端序）。
+ *       当 accepted 为 true 时校验 slot_id < 9、sf_nom < 30、local_ch < 4。
+ * @param frame   待编码帧指针。
+ * @param buf     目标缓冲区。
+ * @param max_len 目标缓冲区容量（至少 PROTO_JOIN_RSP_LEN）。
+ * @return 成功返回 PROTO_JOIN_RSP_LEN（9），失败返回 0。
+ */
+size_t proto_encode_join_rsp(const proto_join_rsp_t *frame,
+                             uint8_t *buf,
+                             size_t max_len);
+
+/**
+ * @brief 解码并校验区域中继入网响应帧 JOIN_RSP（9 字节）。
+ * @note 当 accepted 为 true 时校验 slot_id < 9、sf_nom < 30、local_ch < 4。
+ * @param buf   源缓冲区。
+ * @param len   源数据长度（必须等于 PROTO_JOIN_RSP_LEN）。
+ * @param frame 输出帧指针；校验失败时不被修改。
+ * @return 校验通过且解码成功返回 true，否则返回 false。
+ */
+bool proto_decode_join_rsp(const uint8_t *buf,
+                           size_t len,
+                           proto_join_rsp_t *frame);
 
 #endif                                                                         /* PROTO_V3_H */

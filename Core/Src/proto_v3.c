@@ -388,3 +388,205 @@ bool proto_decode_s_ack(const uint8_t *buf, size_t len, proto_s_ack_t *frame)
     frame->phase_err_ticks = proto_get_i16_le(&buf[3]);
     return true;
 }
+
+size_t proto_encode_area_bcn(const proto_area_bcn_t *frame,
+                             uint8_t *buf,
+                             size_t max_len)
+{
+    uint8_t ctrl;
+
+    if ((frame == NULL) || (buf == NULL) || (max_len < PROTO_AREA_BCN_LEN))
+    {
+        return 0U;
+    }
+
+    if (frame->occupied_mask > PROTO_OCCUPIED_MASK_ALL)
+    {
+        return 0U;
+    }
+
+    ctrl = (uint8_t)(((uint8_t)PROTO_FRAME_AREA_BCN << PROTO_FRAME_TYPE_SHIFT) |
+                     (frame->join_permit ? PROTO_FLAG_BIT0_MASK : 0U));
+    buf[0] = ctrl;
+    proto_put_u16_le(&buf[1], frame->area_id);
+    proto_put_u16_le(&buf[3], frame->sf_idx_epoch);
+    proto_put_u16_le(&buf[5], frame->occupied_mask);
+    buf[7] = frame->sched_ver;
+    buf[8] = frame->free_l2_offset;
+    proto_put_u16_le(&buf[9], frame->rtc_stamp);
+    return PROTO_AREA_BCN_LEN;
+}
+
+bool proto_decode_area_bcn(const uint8_t *buf,
+                           size_t len,
+                           proto_area_bcn_t *frame)
+{
+    proto_frame_type_t ftype;
+    uint8_t reserved;
+    uint16_t occupied_mask;
+
+    if ((buf == NULL) || (frame == NULL) || (len != PROTO_AREA_BCN_LEN))
+    {
+        return false;
+    }
+
+    if (!proto_peek_frame_type(buf, len, &ftype) ||
+        (ftype != PROTO_FRAME_AREA_BCN))
+    {
+        return false;
+    }
+
+    reserved = (uint8_t)((buf[0] >> PROTO_SLOT_ID_SHIFT) & PROTO_SLOT_ID_MASK);
+    if (reserved != 0U)
+    {
+        return false;
+    }
+
+    occupied_mask = proto_get_u16_le(&buf[5]);
+    if (occupied_mask > PROTO_OCCUPIED_MASK_ALL)
+    {
+        return false;
+    }
+
+    frame->join_permit = ((buf[0] & PROTO_FLAG_BIT0_MASK) != 0U);
+    frame->area_id = proto_get_u16_le(&buf[1]);
+    frame->sf_idx_epoch = proto_get_u16_le(&buf[3]);
+    frame->occupied_mask = occupied_mask;
+    frame->sched_ver = buf[7];
+    frame->free_l2_offset = buf[8];
+    frame->rtc_stamp = proto_get_u16_le(&buf[9]);
+    return true;
+}
+
+size_t proto_encode_join_req(const proto_join_req_t *frame,
+                             uint8_t *buf,
+                             size_t max_len)
+{
+    uint8_t ctrl;
+
+    if ((frame == NULL) || (buf == NULL) || (max_len < PROTO_JOIN_REQ_LEN))
+    {
+        return 0U;
+    }
+
+    ctrl = (uint8_t)(((uint8_t)PROTO_FRAME_JOIN_REQ << PROTO_FRAME_TYPE_SHIFT) |
+                     (frame->is_rejoin ? PROTO_FLAG_BIT0_MASK : 0U));
+    buf[0] = ctrl;
+    proto_put_u16_le(&buf[1], frame->target_area_id);
+    proto_put_u16_le(&buf[3], frame->sensor_id);
+    return PROTO_JOIN_REQ_LEN;
+}
+
+bool proto_decode_join_req(const uint8_t *buf,
+                           size_t len,
+                           proto_join_req_t *frame)
+{
+    proto_frame_type_t ftype;
+    uint8_t reserved;
+
+    if ((buf == NULL) || (frame == NULL) || (len != PROTO_JOIN_REQ_LEN))
+    {
+        return false;
+    }
+
+    if (!proto_peek_frame_type(buf, len, &ftype) ||
+        (ftype != PROTO_FRAME_JOIN_REQ))
+    {
+        return false;
+    }
+
+    reserved = (uint8_t)((buf[0] >> PROTO_SLOT_ID_SHIFT) & PROTO_SLOT_ID_MASK);
+    if (reserved != 0U)
+    {
+        return false;
+    }
+
+    frame->is_rejoin = ((buf[0] & PROTO_FLAG_BIT0_MASK) != 0U);
+    frame->target_area_id = proto_get_u16_le(&buf[1]);
+    frame->sensor_id = proto_get_u16_le(&buf[3]);
+    return true;
+}
+
+size_t proto_encode_join_rsp(const proto_join_rsp_t *frame,
+                             uint8_t *buf,
+                             size_t max_len)
+{
+    uint8_t ctrl;
+
+    if ((frame == NULL) || (buf == NULL) || (max_len < PROTO_JOIN_RSP_LEN))
+    {
+        return 0U;
+    }
+
+    if (frame->accepted)
+    {
+        if ((frame->slot_id >= PROTO_MAX_SENSORS_PER_AREA) ||
+            (frame->sf_nom >= PROTO_SUPERFRAMES_PER_CYCLE) ||
+            (frame->local_ch >= PROTO_CHANNEL_COUNT))
+        {
+            return 0U;
+        }
+    }
+    else if (frame->slot_id > PROTO_SLOT_ID_MASK)
+    {
+        return 0U;
+    }
+
+    ctrl = (uint8_t)(((uint8_t)PROTO_FRAME_JOIN_RSP << PROTO_FRAME_TYPE_SHIFT) |
+                     ((frame->slot_id & PROTO_SLOT_ID_MASK) <<
+                      PROTO_SLOT_ID_SHIFT) |
+                     (frame->accepted ? PROTO_FLAG_BIT0_MASK : 0U));
+    buf[0] = ctrl;
+    proto_put_u16_le(&buf[1], frame->area_id);
+    proto_put_u16_le(&buf[3], frame->sensor_id);
+    buf[5] = frame->sf_nom;
+    buf[6] = frame->local_ch;
+    proto_put_i16_le(&buf[7], frame->phase_err_ticks);
+    return PROTO_JOIN_RSP_LEN;
+}
+
+bool proto_decode_join_rsp(const uint8_t *buf,
+                           size_t len,
+                           proto_join_rsp_t *frame)
+{
+    proto_frame_type_t ftype;
+    uint8_t slot_id;
+    bool accepted;
+    uint8_t sf_nom;
+    uint8_t local_ch;
+
+    if ((buf == NULL) || (frame == NULL) || (len != PROTO_JOIN_RSP_LEN))
+    {
+        return false;
+    }
+
+    if (!proto_peek_frame_type(buf, len, &ftype) ||
+        (ftype != PROTO_FRAME_JOIN_RSP))
+    {
+        return false;
+    }
+
+    slot_id = (uint8_t)((buf[0] >> PROTO_SLOT_ID_SHIFT) & PROTO_SLOT_ID_MASK);
+    accepted = ((buf[0] & PROTO_FLAG_BIT0_MASK) != 0U);
+    sf_nom = buf[5];
+    local_ch = buf[6];
+
+    if (accepted)
+    {
+        if ((slot_id >= PROTO_MAX_SENSORS_PER_AREA) ||
+            (sf_nom >= PROTO_SUPERFRAMES_PER_CYCLE) ||
+            (local_ch >= PROTO_CHANNEL_COUNT))
+        {
+            return false;
+        }
+    }
+
+    frame->slot_id = slot_id;
+    frame->accepted = accepted;
+    frame->area_id = proto_get_u16_le(&buf[1]);
+    frame->sensor_id = proto_get_u16_le(&buf[3]);
+    frame->sf_nom = sf_nom;
+    frame->local_ch = local_ch;
+    frame->phase_err_ticks = proto_get_i16_le(&buf[7]);
+    return true;
+}
