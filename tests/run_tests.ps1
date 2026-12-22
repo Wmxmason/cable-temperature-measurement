@@ -63,7 +63,7 @@ $NtcDriverExe = Join-Path $HostBinDir "ctm_ntc_driver_test.exe"
         "-lm", "-o", $NtcDriverExe
     )
 ))
-foreach ($scenario in @("normal", "average", "ntc-open", "supply-open", "pin-open", "pin-gate-fail")) {
+foreach ($scenario in @("normal", "average", "ntc-open", "supply-open", "pin-open", "pin-gate-fail", "supply-only")) {
     [void](Invoke-Checked -Label "Run ntc_driver_test ($scenario)" -FilePath $NtcDriverExe -Arguments @($scenario))
 }
 

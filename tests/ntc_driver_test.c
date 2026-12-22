@@ -371,12 +371,64 @@ static void test_pin_gate_failure(void)
             "read did not recover after PIN gate failures");
 }
 
+static void test_supply_only(void)
+{
+    const unsigned int sample_count = 32U;
+    const uint32_t sentinel = 0x5A5A5A5AU;
+    uint32_t uv = sentinel;
+    unsigned int i;
+
+    reset_mock();
+    require(ntc_read_supply_uv(&uv) == NTC_ERROR_INIT && uv == sentinel,
+            "supply read before init is incorrect");
+    require(ntc_init(), "supply-only initialization failed");
+    require(ntc_read_supply_uv(NULL) == NTC_ERROR_INPUT,
+            "null supply output error is incorrect");
+
+    sequence_length = sample_count;
+    for (i = 0U; i < sequence_length / 2U; i++)
+    {
+        supply_uv_sequence[i] = 3200000U;
+    }
+    for (; i < sequence_length; i++)
+    {
+        supply_uv_sequence[i] = 3400000U;
+    }
+
+    uv = sentinel;
+    require(ntc_read_supply_uv(&uv) == NTC_OK && uv == 3300000U,
+            "supply-only averaging result is incorrect");
+    require(supply_convert_count == sample_count && ntc_convert_count == 0U,
+            "supply-only read did not sample only VDDS 32 times");
+    require(pin_enable_count == 0U && pin_disable_count == 0U &&
+            !pin_output_enabled,
+            "supply-only read must not touch DIO6");
+
+    sequence_length = 0U;
+    uv = sentinel;
+    supply_convert_status = -1;
+    require(ntc_read_supply_uv(&uv) == NTC_ERROR_ADC && uv == sentinel,
+            "supply ADC failure did not propagate or mutated output");
+    require(pin_enable_count == 0U && pin_disable_count == 0U &&
+            !pin_output_enabled,
+            "supply-only ADC failure must not touch DIO6");
+    supply_convert_status = ADC_STATUS_SUCCESS;
+
+    uv = sentinel;
+    supply_uv = 20000U;
+    require(ntc_read_supply_uv(&uv) == NTC_ERROR_INPUT && uv == sentinel,
+            "low supply boundary did not return NTC_ERROR_INPUT");
+    require(pin_enable_count == 0U && pin_disable_count == 0U &&
+            !pin_output_enabled,
+            "supply-only low supply check must not touch DIO6");
+}
+
 int main(int argc, char *argv[])
 {
     if (argc != 2)
     {
         (void)fprintf(stderr,
-                      "usage: %s normal|average|ntc-open|supply-open|pin-open|pin-gate-fail\n",
+                      "usage: %s normal|average|ntc-open|supply-open|pin-open|pin-gate-fail|supply-only\n",
                       argv[0]);
         return EXIT_FAILURE;
     }
@@ -403,6 +455,10 @@ int main(int argc, char *argv[])
     else if (strcmp(argv[1], "pin-gate-fail") == 0)
     {
         test_pin_gate_failure();
+    }
+    else if (strcmp(argv[1], "supply-only") == 0)
+    {
+        test_supply_only();
     }
     else
     {

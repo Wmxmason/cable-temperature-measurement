@@ -178,3 +178,38 @@ ntc_status_t ntc_read_with_stats(int32_t *temperature_centi_c, ntc_sample_stats_
 
     return NTC_OK;
 }
+
+ntc_status_t ntc_read_supply_uv(uint32_t *supply_uv)
+{
+    ntc_adc_samples_t supply_samples = {.raw_min = UINT16_MAX};
+    uint32_t avg_uv;
+    uint32_t sample;
+
+    if (ntc_adc == NULL || ntc_supply_adc == NULL)
+    {
+        return NTC_ERROR_INIT;
+    }
+
+    if (supply_uv == NULL)
+    {
+        return NTC_ERROR_INPUT;
+    }
+
+    /* 仅采 VDDS，不使能 DIO6 输出，确保射频唤醒前门控检测零分压漏电。 */
+    for (sample = 0U; sample < NTC_SAMPLE_COUNT; sample++)
+    {
+        if (!ntc_sample_voltage(ntc_supply_adc, &supply_samples))
+        {
+            return NTC_ERROR_ADC;
+        }
+    }
+
+    avg_uv = (uint32_t)(supply_samples.sum_uv / NTC_SAMPLE_COUNT);
+    if (avg_uv <= 2U * NTC_RAIL_MARGIN_UV)
+    {
+        return NTC_ERROR_INPUT;
+    }
+
+    *supply_uv = avg_uv;
+    return NTC_OK;
+}
