@@ -67,6 +67,16 @@ foreach ($scenario in @("normal", "average", "ntc-open", "supply-open", "pin-ope
     [void](Invoke-Checked -Label "Run ntc_driver_test ($scenario)" -FilePath $NtcDriverExe -Arguments @($scenario))
 }
 
+$TimeWrapExe = Join-Path $HostBinDir "ctm_time_wrap_test.exe"
+[void](Invoke-Checked -Label "Build time_wrap_test" -FilePath $GccExe -Arguments (
+    $GccCommonFlags + @(
+        "-I", (Join-Path $RepoRoot "Core\Inc"),
+        (Join-Path $RepoRoot "tests\time_wrap_test.c"),
+        "-o", $TimeWrapExe
+    )
+))
+[void](Invoke-Checked -Label "Run time_wrap_test" -FilePath $TimeWrapExe -Arguments @())
+
 # 3. TI armcl 18.12.5.LTS Cortex-M3 cross-compile check (zero warnings)
 $ArmSources = @()
 foreach ($dir in @("Core\Src", "Driver\Src", "Tasks\Src", "Middlewares\Proto\Src", "Middlewares\Relay\Src")) {
