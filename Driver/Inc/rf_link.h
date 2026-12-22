@@ -17,6 +17,21 @@
 bool rf_link_init(void);
 
 /**
+ * @brief 查询射频驱动是否已完成初始化
+ *
+ * @return true 射频驱动已就绪，false 尚未初始化或初始化失败
+ */
+bool rf_link_is_initialized(void);
+
+/**
+ * @brief 释放射频电源请求，允许 CC1310 进入 Standby 低功耗模式
+ *
+ * 通过调用 RF_yield() 通知射频驱动当前无后续命令，可在任务空闲时断电降耗；
+ * 若射频驱动尚未初始化，则直接返回不做任何操作。
+ */
+void rf_link_yield(void);
+
+/**
  * @brief 切换射频工作频点并锁定频率合成器
  *
  * @param ch 逻辑信道编号，范围 0 ~ (RF_LINK_CHANNEL_COUNT - 1)

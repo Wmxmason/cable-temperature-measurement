@@ -98,6 +98,19 @@ bool rf_link_init(void)
     return true;
 }
 
+bool rf_link_is_initialized(void)
+{
+    return (rf_handle != NULL);
+}
+
+void rf_link_yield(void)
+{
+    if (rf_handle != NULL)
+    {
+        RF_yield(rf_handle);
+    }
+}
+
 bool rf_link_set_channel(uint8_t ch)
 {
     if (rf_handle == NULL || ch >= RF_LINK_CHANNEL_COUNT)
