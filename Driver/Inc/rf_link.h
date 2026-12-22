@@ -4,9 +4,12 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define RF_LINK_CHANNEL_COUNT     4U                                           /* 0:433.20, 1:433.60, 2:434.00, 3:434.40 MHz */
-#define RF_LINK_MAX_PAYLOAD       64U
-#define RF_LINK_RAT_TICKS_PER_MS  4000U                                        /* 4 MHz RAT: 4000 ticks/ms */
+#define RF_LINK_CHANNEL_COUNT           4U                                     /* 0:433.20, 1:433.60, 2:434.00, 3:434.40 MHz */
+#define RF_LINK_MAX_PAYLOAD             64U
+#define RF_LINK_RAT_TICKS_PER_MS        4000U                                  /* 4 MHz RAT: 4000 ticks/ms */
+#define RF_LINK_LONG_PREAMBLE_MS        8U                                     /* AREA_BCN 8.00 ms 扩展前导 */
+#define RF_LINK_MAX_PREAMBLE_MS         200U                                   /* 扩展前导时长上限（ms） */
+#define RF_LINK_SNIFF_RSSI_THR_DEFAULT  ((int8_t)(-105))                       /* 默认嗅探 RSSI 门限（dBm） */
 
 /**
  * @brief 初始化射频驱动并配置接收数据队列
@@ -117,5 +120,41 @@ int rf_link_tx_then_rx(const uint8_t *tx_payload,
                        uint32_t rx_timeout_ms,
                        int8_t *rssi_dbm,
                        uint32_t *rx_sfd_rat_tick);
+
+/**
+ * @brief 使用 CMD_PROP_TX_ADV 定时发送扩展长前导数据包
+ *
+ * 在有效载荷前自动预置 1 字节长度头（与 bVarLen = 1 接收端兼容），并重复发送
+ * 前导码直到 preamble_ms（1 ~ RF_LINK_MAX_PREAMBLE_MS）到达后切入同步字。
+ *
+ * @param payload     待发送有效载荷指针，不可为 NULL
+ * @param len         待发送字节数，范围 1 ~ RF_LINK_MAX_PAYLOAD
+ * @param preamble_ms 扩展前导时长（毫秒），范围 1 ~ RF_LINK_MAX_PREAMBLE_MS
+ * @return true 发送完成且状态正常，false 未初始化、参数非法或发射失败
+ */
+bool rf_link_send_long_preamble(const uint8_t *payload,
+                                uint8_t len,
+                                uint16_t preamble_ms);
+
+/**
+ * @brief 在总窗口内以低占空比周期嗅探 8 ms 长前导数据包
+ *
+ * 以 7.0 ms 步进循环执行 CMD_PROP_RX_SNIFF（RSSI + PQT 联合载波侦听，
+ * 空闲约 0.75 ms 即退回休眠），跨 32 位 RAT 回绕安全判断窗口截止时刻。
+ *
+ * @param buf             接收有效载荷的输出缓冲区指针，不可为 NULL
+ * @param max_len         输出缓冲区最大容量（字节），须大于 0
+ * @param window_ms       总嗅探窗口时长（毫秒），范围 1 ~ 500000
+ * @param rssi_thr_dbm    载波侦听 RSSI 门限（dBm），如 RF_LINK_SNIFF_RSSI_THR_DEFAULT
+ * @param rssi_dbm        可选输出参数，返回捕获帧 RSSI（dBm），可传 NULL
+ * @param rx_sfd_rat_tick 可选输出参数，返回捕获帧 SFD 的 4 MHz RAT 戳，可传 NULL
+ * @return >0 实际接收字节数；0 窗口超时未捕获；-1 未初始化/参数非法/缓冲不足或错误
+ */
+int rf_link_rx_sniff(uint8_t *buf,
+                     uint8_t max_len,
+                     uint32_t window_ms,
+                     int8_t rssi_thr_dbm,
+                     int8_t *rssi_dbm,
+                     uint32_t *rx_sfd_rat_tick);
 
 #endif                                                                         /* RF_LINK_H */
