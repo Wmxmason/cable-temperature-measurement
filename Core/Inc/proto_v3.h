@@ -293,7 +293,7 @@ typedef struct
     uint16_t area_id;                                                          /* 区域中继编号 */
     uint16_t sf_idx_epoch;                                                     /* 超帧序号/纪元 */
     uint16_t occupied_mask;                                                    /* 已占槽位掩码（bit0..8） */
-    uint8_t sched_ver;                                                         /* 当前排程版本号 */
+    uint8_t sched_ver;                                                         /* 当前排程版本号（0..63） */
     uint8_t free_l2_offset;                                                    /* 下一空闲 L2 超帧偏移 */
     uint16_t rtc_stamp;                                                        /* 中继粗时标 */
 } proto_area_bcn_t;
@@ -327,7 +327,7 @@ typedef struct
  * @note 布局：[0] FrameCtrl(type=2, 0, join_permit[0]),
  *             [1..2] area_id, [3..4] sf_idx_epoch, [5..6] occupied_mask,
  *             [7] sched_ver, [8] free_l2_offset, [9..10] rtc_stamp（均为 LE）。
- * @param frame   待编码帧指针（occupied_mask <= 0x01FF）。
+ * @param frame   待编码帧指针（occupied_mask <= 0x01FF，sched_ver <= 63）。
  * @param buf     目标缓冲区。
  * @param max_len 目标缓冲区容量（至少 PROTO_AREA_BCN_LEN）。
  * @return 成功返回 PROTO_AREA_BCN_LEN（11），失败返回 0。
@@ -338,7 +338,7 @@ size_t proto_encode_area_bcn(const proto_area_bcn_t *frame,
 
 /**
  * @brief 解码并校验区域信标帧 AREA_BCN（11 字节）。
- * @note 校验帧类型、保留位 [4:1]==0 及 occupied_mask <= 0x01FF。
+ * @note 校验帧类型、保留位 [4:1]==0、occupied_mask <= 0x01FF 及 sched_ver <= 63。
  * @param buf   源缓冲区。
  * @param len   源数据长度（必须等于 PROTO_AREA_BCN_LEN）。
  * @param frame 输出帧指针；校验失败时不被修改。
@@ -459,7 +459,8 @@ typedef struct
  *             [2..3] hop_dst, [4..5] hop_src, [6] batch_seq,
  *             [7..7+10k-1] k 条标准记录,
  *             [7+10k..7+10k+3] CRC-32 IEEE（覆盖 [0..7+10k-1]，小端序）。
- * @param frame   待编码帧指针（sched_ver <= 63，LRM k=1..4，50k k=1..8）。
+ * @param frame   待编码帧指针（sched_ver <= 63，is_lrm 与 rate_200k 互斥，
+ *                LRM k=1..4，50k k=1..8）。
  * @param buf     目标缓冲区。
  * @param max_len 目标缓冲区容量。
  * @return 成功返回总字节数（11 + 10*k），失败返回 0。
@@ -470,7 +471,7 @@ size_t proto_encode_agg_data(const proto_agg_data_t *frame,
 
 /**
  * @brief 解码并校验中继链动态聚合数据帧 AGG_DATA。
- * @note 校验帧长度、帧类型、LRM/50k 记录数上限及整帧 IEEE CRC-32。
+ * @note 校验帧长度、帧类型、is_lrm/rate_200k 互斥、记录数上限及整帧 IEEE CRC-32。
  * @param buf   源缓冲区。
  * @param len   源数据字节数。
  * @param frame 输出帧指针；校验失败时不被修改。
@@ -508,7 +509,7 @@ typedef struct
     proto_flow_ctrl_t flow_ctrl;                                               /* 三态流控码（0..2，3 非法） */
     bool is_bypass_ack;                                                        /* 1=旁路链确认，0=常规主路确认 */
     uint8_t echo_batch_seq;                                                    /* 回显单跳批次确认序号 */
-    uint8_t sched_ver;                                                         /* 当前排程表版本号 */
+    uint8_t sched_ver;                                                         /* 当前排程表版本号（0..63） */
     uint8_t sync_level;                                                        /* 发送方时钟树层级（0=汇聚根） */
     int16_t phase_err_ticks;                                                   /* 相位误差（0.25 us/LSB） */
 } proto_chain_ack_t;
@@ -531,7 +532,7 @@ typedef struct
  * @note 布局：[0] FrameCtrl(type=6, flow_ctrl[4:3], rsv[2:1]=0, bypass[0]),
  *             [1] echo_batch_seq, [2] sched_ver, [3] sync_level,
  *             [4..5] phase_err_ticks（i16 小端序）。
- * @param frame   待编码帧指针（flow_ctrl 仅允许 0..2）。
+ * @param frame   待编码帧指针（flow_ctrl 仅允许 0..2，sched_ver <= 63）。
  * @param buf     目标缓冲区。
  * @param max_len 目标缓冲区容量（至少 PROTO_CHAIN_ACK_LEN）。
  * @return 成功返回 PROTO_CHAIN_ACK_LEN（6），失败返回 0。
@@ -542,7 +543,7 @@ size_t proto_encode_chain_ack(const proto_chain_ack_t *frame,
 
 /**
  * @brief 解码并校验中继链确认帧 CHAIN_ACK（6 字节）。
- * @note 校验帧类型、保留位 [2:1]==0 及 flow_ctrl <= 2。
+ * @note 校验帧类型、保留位 [2:1]==0、flow_ctrl <= 2 及 sched_ver <= 63。
  * @param buf   源缓冲区。
  * @param len   源数据长度（必须等于 PROTO_CHAIN_ACK_LEN）。
  * @param frame 输出帧指针；校验失败时不被修改。

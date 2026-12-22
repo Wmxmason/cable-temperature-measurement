@@ -597,7 +597,26 @@ static void test_area_bcn_codec(void)
         check(dst.rtc_stamp == src.rtc_stamp, "AREA_BCN rtc_stamp");
     }
 
-    /* 拒绝错误帧类型、非零保留位 [4:1] 与越界 occupied_mask。 */
+    /* 验证 sched_ver 边界（0 和 63）可正常编解码。 */
+    src.occupied_mask = 0x0055U;
+    src.sched_ver = 0U;
+    check(proto_encode_area_bcn(&src, wire, sizeof(wire)) == PROTO_AREA_BCN_LEN,
+          "AREA_BCN encode sched_ver=0");
+    memset(&dst, 0xFF, sizeof(dst));
+    check(proto_decode_area_bcn(wire, sizeof(wire), &dst),
+          "AREA_BCN decode sched_ver=0");
+    check(dst.sched_ver == 0U, "AREA_BCN sched_ver=0 roundtrip");
+
+    src.sched_ver = PROTO_SCHED_VER_MAX;
+    check(proto_encode_area_bcn(&src, wire, sizeof(wire)) == PROTO_AREA_BCN_LEN,
+          "AREA_BCN encode sched_ver=63");
+    memset(&dst, 0xFF, sizeof(dst));
+    check(proto_decode_area_bcn(wire, sizeof(wire), &dst),
+          "AREA_BCN decode sched_ver=63");
+    check(dst.sched_ver == PROTO_SCHED_VER_MAX,
+          "AREA_BCN sched_ver=63 roundtrip");
+
+    /* 拒绝错误帧类型、非零保留位 [4:1]、越界 occupied_mask 与 sched_ver。 */
     memcpy(bad, expected, sizeof(bad));
     bad[0] = (uint8_t)((PROTO_FRAME_JOIN_REQ << PROTO_FRAME_TYPE_SHIFT) | 1U);
     dst = sentinel;
@@ -621,6 +640,33 @@ static void test_area_bcn_codec(void)
           "AREA_BCN decode rejects occupied_mask=0x0200");
     check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
           "AREA_BCN sentinel unchanged on bad occupied_mask");
+
+    {
+        static const uint8_t bad_sver[] = { 64U, 255U };
+        uint8_t buf_sentinel[PROTO_AREA_BCN_LEN];
+        size_t si;
+
+        memset(buf_sentinel, 0xC3, sizeof(buf_sentinel));
+        for (si = 0U; si < sizeof(bad_sver) / sizeof(bad_sver[0]); si++)
+        {
+            src.occupied_mask = 0x0055U;
+            src.sched_ver = bad_sver[si];
+            memcpy(wire, buf_sentinel, sizeof(wire));
+            check(proto_encode_area_bcn(&src, wire, sizeof(wire)) == 0U,
+                  "AREA_BCN encode rejects sched_ver > 63");
+            check(memcmp(wire, buf_sentinel, sizeof(wire)) == 0,
+                  "AREA_BCN buf unchanged on bad sched_ver");
+
+            memcpy(bad, expected, sizeof(bad));
+            bad[7] = bad_sver[si];
+            dst = sentinel;
+            check(!proto_decode_area_bcn(bad, sizeof(bad), &dst),
+                  "AREA_BCN decode rejects sched_ver > 63");
+            check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+                  "AREA_BCN sentinel unchanged on bad sched_ver");
+        }
+        src.sched_ver = 0x07U;
+    }
 
     check(proto_encode_area_bcn(NULL, wire, sizeof(wire)) == 0U,
           "AREA_BCN encode rejects NULL frame");
@@ -1128,13 +1174,55 @@ static void test_agg_data_codec(void)
     src.sched_ver = 0U;
     check(proto_encode_agg_data(&src, wire, 30U) == 0U,
           "AGG_DATA encode rejects short buffer");
-    src.records[1].seq12 = PROTO_SEQ12_MAX + 1U;
-    check(proto_encode_agg_data(&src, wire, sizeof(wire)) == 0U,
-          "AGG_DATA encode rejects invalid inner record");
+    /* is_lrm 与 rate_200k 互斥，且编码失败时缓冲区须保持原状。 */
+    {
+        uint8_t buf_sentinel[PROTO_AGG_MAX_LEN_50K];
+
+        memset(buf_sentinel, 0xC3, sizeof(buf_sentinel));
+        fill_sample_agg(&src, 2U, true, false, true, 7U);
+        memcpy(wire, buf_sentinel, sizeof(wire));
+        check(proto_encode_agg_data(&src, wire, sizeof(wire)) == 0U,
+              "AGG_DATA encode rejects is_lrm && rate_200k");
+        check(memcmp(wire, buf_sentinel, sizeof(wire)) == 0,
+              "AGG_DATA buf unchanged on mutually exclusive PHY flags");
+
+        /* records[0] 合法而 records[1] seq12=4096：零写入返回。 */
+        fill_sample_agg(&src, 2U, false, false, false, 7U);
+        src.records[1].seq12 = PROTO_SEQ12_MAX + 1U;
+        memcpy(wire, buf_sentinel, sizeof(wire));
+        check(proto_encode_agg_data(&src, wire, sizeof(wire)) == 0U,
+              "AGG_DATA encode rejects records[1] seq12=4096");
+        check(memcmp(wire, buf_sentinel, sizeof(wire)) == 0,
+              "AGG_DATA buf unchanged on records[1] seq12=4096");
+
+        /* records[0] 合法而 records[1] age4=16：零写入返回。 */
+        fill_sample_agg(&src, 2U, false, false, false, 7U);
+        src.records[1].age4 = PROTO_AGE4_MAX + 1U;
+        memcpy(wire, buf_sentinel, sizeof(wire));
+        check(proto_encode_agg_data(&src, wire, sizeof(wire)) == 0U,
+              "AGG_DATA encode rejects records[1] age4=16");
+        check(memcmp(wire, buf_sentinel, sizeof(wire)) == 0,
+              "AGG_DATA buf unchanged on records[1] age4=16");
+    }
     check(proto_encode_agg_data(NULL, wire, sizeof(wire)) == 0U,
           "AGG_DATA encode rejects NULL frame");
     check(proto_encode_agg_data(&src, NULL, sizeof(wire)) == 0U,
           "AGG_DATA encode rejects NULL buf");
+
+    /* 伪造带合法 CRC-32 的 is_lrm && rate_200k 互斥帧，解码侧必须拦截。 */
+    fill_sample_agg(&src, 2U, true, false, false, 5U);
+    len = proto_encode_agg_data(&src, wire, sizeof(wire));
+    check(len == (PROTO_AGG_HDR_LEN + 20U + PROTO_AGG_CRC32_LEN),
+          "encode base LRM k=2 frame");
+    memcpy(corrupted, wire, len);
+    corrupted[1] |= PROTO_AGG_FLAG_200K_MASK;
+    forged_crc = proto_crc32_ieee(corrupted, len - PROTO_AGG_CRC32_LEN);
+    proto_put_u32_le(&corrupted[len - PROTO_AGG_CRC32_LEN], forged_crc);
+    dst = sentinel;
+    check(!proto_decode_agg_data(corrupted, len, &dst),
+          "AGG_DATA decode rejects forged is_lrm && rate_200k with valid CRC");
+    check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+          "AGG_DATA sentinel unchanged on forged mutually exclusive flags");
 
     /* 伪造带合法 CRC-32 的非法 LRM k=5 帧，解码侧仍必须拦截。 */
     fill_sample_agg(&src, 5U, false, false, false, 5U);
@@ -1300,7 +1388,55 @@ static void test_chain_ack_codec(void)
     check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
           "CHAIN_ACK sentinel unchanged on rsv 0x04");
 
-    /* 拒绝错误帧类型、短缓冲区、错误长度及 NULL。 */
+    /* 拒绝错误帧类型、越界 sched_ver、短缓冲区、错误长度及 NULL。 */
+    {
+        static const uint8_t bad_sver[] = { 64U, 255U };
+        uint8_t buf_sentinel[PROTO_CHAIN_ACK_LEN];
+        size_t si;
+
+        memset(buf_sentinel, 0xC3, sizeof(buf_sentinel));
+        src.flow_ctrl = PROTO_FLOW_OK;
+        src.sched_ver = 0U;
+        check(proto_encode_chain_ack(&src, wire, sizeof(wire)) ==
+              PROTO_CHAIN_ACK_LEN, "CHAIN_ACK encode sched_ver=0");
+        memset(&dst, 0xFF, sizeof(dst));
+        check(proto_decode_chain_ack(wire, sizeof(wire), &dst),
+              "CHAIN_ACK decode sched_ver=0");
+        check(dst.sched_ver == 0U, "CHAIN_ACK sched_ver=0 roundtrip");
+
+        src.sched_ver = PROTO_SCHED_VER_MAX;
+        check(proto_encode_chain_ack(&src, wire, sizeof(wire)) ==
+              PROTO_CHAIN_ACK_LEN, "CHAIN_ACK encode sched_ver=63");
+        memset(&dst, 0xFF, sizeof(dst));
+        check(proto_decode_chain_ack(wire, sizeof(wire), &dst),
+              "CHAIN_ACK decode sched_ver=63");
+        check(dst.sched_ver == PROTO_SCHED_VER_MAX,
+              "CHAIN_ACK sched_ver=63 roundtrip");
+
+        for (si = 0U; si < sizeof(bad_sver) / sizeof(bad_sver[0]); si++)
+        {
+            src.flow_ctrl = PROTO_FLOW_OK;
+            src.sched_ver = bad_sver[si];
+            memcpy(wire, buf_sentinel, sizeof(wire));
+            check(proto_encode_chain_ack(&src, wire, sizeof(wire)) == 0U,
+                  "CHAIN_ACK encode rejects sched_ver > 63");
+            check(memcmp(wire, buf_sentinel, sizeof(wire)) == 0,
+                  "CHAIN_ACK buf unchanged on bad sched_ver");
+
+            src.sched_ver = 0x12U;
+            check(proto_encode_chain_ack(&src, bad, sizeof(bad)) ==
+                  PROTO_CHAIN_ACK_LEN, "CHAIN_ACK encode valid base");
+            bad[2] = bad_sver[si];
+            dst = sentinel;
+            check(!proto_decode_chain_ack(bad, sizeof(bad), &dst),
+                  "CHAIN_ACK decode rejects sched_ver > 63");
+            check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+                  "CHAIN_ACK sentinel unchanged on bad sched_ver");
+        }
+        check(proto_encode_chain_ack(&src, wire, sizeof(wire)) ==
+              PROTO_CHAIN_ACK_LEN, "CHAIN_ACK re-encode valid wire");
+    }
+
     memcpy(bad, wire, sizeof(bad));
     bad[0] = (uint8_t)(PROTO_FRAME_AGG_DATA << PROTO_FRAME_TYPE_SHIFT);
     dst = sentinel;

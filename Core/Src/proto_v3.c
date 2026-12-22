@@ -400,7 +400,8 @@ size_t proto_encode_area_bcn(const proto_area_bcn_t *frame,
         return 0U;
     }
 
-    if (frame->occupied_mask > PROTO_OCCUPIED_MASK_ALL)
+    if ((frame->occupied_mask > PROTO_OCCUPIED_MASK_ALL) ||
+        (frame->sched_ver > PROTO_SCHED_VER_MAX))
     {
         return 0U;
     }
@@ -443,7 +444,8 @@ bool proto_decode_area_bcn(const uint8_t *buf,
     }
 
     occupied_mask = proto_get_u16_le(&buf[5]);
-    if (occupied_mask > PROTO_OCCUPIED_MASK_ALL)
+    if ((occupied_mask > PROTO_OCCUPIED_MASK_ALL) ||
+        (buf[7] > PROTO_SCHED_VER_MAX))
     {
         return false;
     }
@@ -657,6 +659,11 @@ size_t proto_encode_agg_data(const proto_agg_data_t *frame,
         return 0U;
     }
 
+    if (frame->is_lrm && frame->rate_200k)
+    {
+        return 0U;
+    }
+
     max_records = frame->is_lrm ? PROTO_AGG_MAX_RECORDS_LRM :
                                   PROTO_AGG_MAX_RECORDS_50K;
     if ((frame->record_count == 0U) || (frame->record_count > max_records))
@@ -670,6 +677,16 @@ size_t proto_encode_agg_data(const proto_agg_data_t *frame,
     if (max_len < total_len)
     {
         return 0U;
+    }
+
+    /* 写入 buf 前预校验全部记录，保证编码失败时 buf 字节零改动。 */
+    for (i = 0U; i < frame->record_count; i++)
+    {
+        if ((frame->records[i].seq12 > PROTO_SEQ12_MAX) ||
+            (frame->records[i].age4 > PROTO_AGE4_MAX))
+        {
+            return 0U;
+        }
     }
 
     buf[0] = (uint8_t)(((uint8_t)PROTO_FRAME_AGG_DATA <<
@@ -707,6 +724,7 @@ bool proto_decode_agg_data(const uint8_t *buf,
     proto_frame_type_t ftype;
     uint8_t rec_count;
     bool is_lrm;
+    bool rate_200k;
     uint8_t max_records;
     size_t body_len;
     size_t expected_len;
@@ -733,6 +751,12 @@ bool proto_decode_agg_data(const uint8_t *buf,
 
     rec_count = (uint8_t)((buf[0] >> PROTO_SLOT_ID_SHIFT) & PROTO_SLOT_ID_MASK);
     is_lrm = ((buf[1] & PROTO_AGG_FLAG_LRM_MASK) != 0U);
+    rate_200k = ((buf[1] & PROTO_AGG_FLAG_200K_MASK) != 0U);
+    if (is_lrm && rate_200k)
+    {
+        return false;
+    }
+
     max_records = is_lrm ? PROTO_AGG_MAX_RECORDS_LRM :
                            PROTO_AGG_MAX_RECORDS_50K;
     if ((rec_count == 0U) || (rec_count > max_records))
@@ -756,7 +780,7 @@ bool proto_decode_agg_data(const uint8_t *buf,
 
     tmp.is_bypass = ((buf[0] & PROTO_FLAG_BIT0_MASK) != 0U);
     tmp.is_lrm = is_lrm;
-    tmp.rate_200k = ((buf[1] & PROTO_AGG_FLAG_200K_MASK) != 0U);
+    tmp.rate_200k = rate_200k;
     tmp.sched_ver = (uint8_t)((buf[1] >> PROTO_SCHED_VER_SHIFT) &
                               PROTO_SCHED_VER_MASK);
     tmp.hop_dst = proto_get_u16_le(&buf[2]);
@@ -805,6 +829,11 @@ size_t proto_encode_chain_ack(const proto_chain_ack_t *frame,
         return 0U;
     }
 
+    if (frame->sched_ver > PROTO_SCHED_VER_MAX)
+    {
+        return 0U;
+    }
+
     flow = (uint8_t)((uint8_t)frame->flow_ctrl & PROTO_FLOW_CTRL_MASK);
     ctrl = (uint8_t)(((uint8_t)PROTO_FRAME_CHAIN_ACK <<
                       PROTO_FRAME_TYPE_SHIFT) |
@@ -844,6 +873,11 @@ bool proto_decode_chain_ack(const uint8_t *buf,
     raw_flow = (uint8_t)((buf[0] >> PROTO_FLOW_CTRL_SHIFT) &
                          PROTO_FLOW_CTRL_MASK);
     if (raw_flow > (uint8_t)PROTO_FLOW_BUSY_HOLD)
+    {
+        return false;
+    }
+
+    if (buf[2] > PROTO_SCHED_VER_MAX)
     {
         return false;
     }
