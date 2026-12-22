@@ -964,6 +964,247 @@ static void test_local_schedule_math(void)
     check(wbyp_count == 10U, "exact 10 W_byp superframes per 30 s cycle");
 }
 
+static void fill_sample_agg(proto_agg_data_t *agg,
+                            uint8_t count,
+                            bool is_lrm,
+                            bool is_bypass,
+                            bool rate_200k,
+                            uint8_t sched_ver)
+{
+    uint8_t i;
+
+    memset(agg, 0, sizeof(*agg));
+    agg->is_bypass = is_bypass;
+    agg->is_lrm = is_lrm;
+    agg->rate_200k = rate_200k;
+    agg->sched_ver = sched_ver;
+    agg->hop_dst = 0x0012U;
+    agg->hop_src = 0x0011U;
+    agg->batch_seq = 0xA7U;
+    agg->record_count = count;
+
+    for (i = 0U; i < count; i++)
+    {
+        agg->records[i].area_id = (uint16_t)(0x0100U + i);
+        agg->records[i].sensor_id = (uint16_t)(0x0200U + i);
+        agg->records[i].temp_centi_c = (int16_t)(-1525 + ((int16_t)i * 250));
+        agg->records[i].hum_centi_pct = (uint16_t)(5000U + (i * 100U));
+        agg->records[i].seq12 = (uint16_t)(4095U - i);
+        agg->records[i].age4 = (uint8_t)(i & 0x0FU);
+    }
+}
+
+static void check_agg_equal(const proto_agg_data_t *a,
+                            const proto_agg_data_t *b)
+{
+    uint8_t i;
+
+    check(a->is_bypass == b->is_bypass, "AGG_DATA is_bypass");
+    check(a->is_lrm == b->is_lrm, "AGG_DATA is_lrm");
+    check(a->rate_200k == b->rate_200k, "AGG_DATA rate_200k");
+    check(a->sched_ver == b->sched_ver, "AGG_DATA sched_ver");
+    check(a->hop_dst == b->hop_dst, "AGG_DATA hop_dst");
+    check(a->hop_src == b->hop_src, "AGG_DATA hop_src");
+    check(a->batch_seq == b->batch_seq, "AGG_DATA batch_seq");
+    check(a->record_count == b->record_count, "AGG_DATA record_count");
+
+    for (i = 0U; i < a->record_count; i++)
+    {
+        check(a->records[i].area_id == b->records[i].area_id,
+              "AGG_DATA rec area_id");
+        check(a->records[i].sensor_id == b->records[i].sensor_id,
+              "AGG_DATA rec sensor_id");
+        check(a->records[i].temp_centi_c == b->records[i].temp_centi_c,
+              "AGG_DATA rec temp_centi_c");
+        check(a->records[i].hum_centi_pct == b->records[i].hum_centi_pct,
+              "AGG_DATA rec hum_centi_pct");
+        check(a->records[i].seq12 == b->records[i].seq12,
+              "AGG_DATA rec seq12");
+        check(a->records[i].age4 == b->records[i].age4,
+              "AGG_DATA rec age4");
+    }
+}
+
+static void test_agg_data_codec(void)
+{
+    proto_agg_data_t src;
+    proto_agg_data_t dst;
+    proto_agg_data_t sentinel;
+    uint8_t wire[PROTO_AGG_MAX_LEN_50K];
+    uint8_t corrupted[PROTO_AGG_MAX_LEN_50K];
+    uint8_t k;
+    size_t len;
+    size_t byte_idx;
+    uint8_t bit_idx;
+    uint32_t forged_crc;
+
+    memset(&sentinel, 0x5A, sizeof(sentinel));
+
+    /* 50 kbps 模式：k = 1..8，长度 21..91 B。 */
+    for (k = 1U; k <= PROTO_AGG_MAX_RECORDS_50K; k++)
+    {
+        size_t exp_len = PROTO_AGG_HDR_LEN +
+                         ((size_t)k * PROTO_RECORD_SIZE) +
+                         PROTO_AGG_CRC32_LEN;
+        bool bypass = ((k % 2U) == 0U);
+        bool r200k = ((k % 3U) == 0U);
+        uint8_t sver = (k == 1U) ? 0U : PROTO_SCHED_VER_MAX;
+
+        fill_sample_agg(&src, k, false, bypass, r200k, sver);
+        len = proto_encode_agg_data(&src, wire, sizeof(wire));
+        check(len == exp_len, "AGG_DATA 50k encoded length");
+
+        memset(&dst, 0xFF, sizeof(dst));
+        check(proto_decode_agg_data(wire, len, &dst),
+              "AGG_DATA 50k decode valid");
+        check_agg_equal(&src, &dst);
+
+        /* 未使用槽位应被清零。 */
+        if (k < PROTO_AGG_MAX_RECORDS_50K)
+        {
+            check((dst.records[k].area_id == 0U) &&
+                  (dst.records[k].sensor_id == 0U) &&
+                  (dst.records[k].temp_centi_c == 0) &&
+                  (dst.records[k].hum_centi_pct == 0U) &&
+                  (dst.records[k].seq12 == 0U) &&
+                  (dst.records[k].age4 == 0U),
+                  "AGG_DATA unused record slots zeroed");
+        }
+    }
+
+    /* 5 kbps LRM 模式：k = 1..4，长度 21..51 B。 */
+    for (k = 1U; k <= PROTO_AGG_MAX_RECORDS_LRM; k++)
+    {
+        size_t exp_len = PROTO_AGG_HDR_LEN +
+                         ((size_t)k * PROTO_RECORD_SIZE) +
+                         PROTO_AGG_CRC32_LEN;
+
+        fill_sample_agg(&src, k, true, true, false, 19U);
+        len = proto_encode_agg_data(&src, wire, sizeof(wire));
+        check(len == exp_len, "AGG_DATA LRM encoded length");
+
+        memset(&dst, 0xFF, sizeof(dst));
+        check(proto_decode_agg_data(wire, len, &dst),
+              "AGG_DATA LRM decode valid");
+        check_agg_equal(&src, &dst);
+    }
+
+    /* 对 k=8（91 字节 = 728 比特）执行全帧单比特翻转拦截测试。 */
+    fill_sample_agg(&src, PROTO_AGG_MAX_RECORDS_50K, false, true, true, 42U);
+    len = proto_encode_agg_data(&src, wire, sizeof(wire));
+    check(len == PROTO_AGG_MAX_LEN_50K, "AGG_DATA k=8 length is 91 B");
+
+    for (byte_idx = 0U; byte_idx < len; byte_idx++)
+    {
+        for (bit_idx = 0U; bit_idx < 8U; bit_idx++)
+        {
+            memcpy(corrupted, wire, len);
+            corrupted[byte_idx] ^= (uint8_t)(1U << bit_idx);
+            dst = sentinel;
+            check(!proto_decode_agg_data(corrupted, len, &dst),
+                  "AGG_DATA rejects every single-bit flip");
+            check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+                  "AGG_DATA sentinel unchanged on bit flip");
+        }
+    }
+
+    /* 编码侧拒绝 k=0、k=9、LRM k=5、sched_ver=64、短缓冲区、非法记录与 NULL。 */
+    fill_sample_agg(&src, 1U, false, false, false, 0U);
+    src.record_count = 0U;
+    check(proto_encode_agg_data(&src, wire, sizeof(wire)) == 0U,
+          "AGG_DATA encode rejects k=0");
+    src.record_count = 9U;
+    check(proto_encode_agg_data(&src, wire, sizeof(wire)) == 0U,
+          "AGG_DATA encode rejects k=9");
+    src.is_lrm = true;
+    src.record_count = 5U;
+    check(proto_encode_agg_data(&src, wire, sizeof(wire)) == 0U,
+          "AGG_DATA encode rejects LRM k=5");
+    src.is_lrm = false;
+    src.record_count = 2U;
+    src.sched_ver = PROTO_SCHED_VER_MAX + 1U;
+    check(proto_encode_agg_data(&src, wire, sizeof(wire)) == 0U,
+          "AGG_DATA encode rejects sched_ver=64");
+    src.sched_ver = 0U;
+    check(proto_encode_agg_data(&src, wire, 30U) == 0U,
+          "AGG_DATA encode rejects short buffer");
+    src.records[1].seq12 = PROTO_SEQ12_MAX + 1U;
+    check(proto_encode_agg_data(&src, wire, sizeof(wire)) == 0U,
+          "AGG_DATA encode rejects invalid inner record");
+    check(proto_encode_agg_data(NULL, wire, sizeof(wire)) == 0U,
+          "AGG_DATA encode rejects NULL frame");
+    check(proto_encode_agg_data(&src, NULL, sizeof(wire)) == 0U,
+          "AGG_DATA encode rejects NULL buf");
+
+    /* 伪造带合法 CRC-32 的非法 LRM k=5 帧，解码侧仍必须拦截。 */
+    fill_sample_agg(&src, 5U, false, false, false, 5U);
+    len = proto_encode_agg_data(&src, wire, sizeof(wire));
+    check(len == (PROTO_AGG_HDR_LEN + 50U + PROTO_AGG_CRC32_LEN),
+          "encode base k=5 frame");
+    memcpy(corrupted, wire, len);
+    corrupted[1] |= PROTO_AGG_FLAG_LRM_MASK;
+    forged_crc = proto_crc32_ieee(corrupted, len - PROTO_AGG_CRC32_LEN);
+    proto_put_u32_le(&corrupted[len - PROTO_AGG_CRC32_LEN], forged_crc);
+    dst = sentinel;
+    check(!proto_decode_agg_data(corrupted, len, &dst),
+          "AGG_DATA decode rejects forged LRM k=5 with valid CRC");
+    check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+          "AGG_DATA sentinel unchanged on forged LRM k=5");
+
+    /* 伪造带合法 CRC-32 的 k=0 与错误帧类型帧。 */
+    corrupted[0] = (uint8_t)(PROTO_FRAME_AGG_DATA << PROTO_FRAME_TYPE_SHIFT);
+    corrupted[1] = 0U;
+    forged_crc = proto_crc32_ieee(corrupted, PROTO_AGG_HDR_LEN);
+    proto_put_u32_le(&corrupted[PROTO_AGG_HDR_LEN], forged_crc);
+    dst = sentinel;
+    check(!proto_decode_agg_data(corrupted, 11U, &dst),
+          "AGG_DATA decode rejects k=0");
+    check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+          "AGG_DATA sentinel unchanged on k=0");
+
+    memcpy(corrupted, wire, len);
+    corrupted[0] = (uint8_t)((PROTO_FRAME_S_DATA << PROTO_FRAME_TYPE_SHIFT) |
+                             (5U << PROTO_SLOT_ID_SHIFT));
+    forged_crc = proto_crc32_ieee(corrupted, len - PROTO_AGG_CRC32_LEN);
+    proto_put_u32_le(&corrupted[len - PROTO_AGG_CRC32_LEN], forged_crc);
+    dst = sentinel;
+    check(!proto_decode_agg_data(corrupted, len, &dst),
+          "AGG_DATA decode rejects wrong frame type");
+    check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+          "AGG_DATA sentinel unchanged on wrong type");
+
+    /* 伪造带合法 CRC-32 的 k=9 帧（101 B，超出 50k 上限 91 B）。 */
+    {
+        uint8_t oversized[PROTO_AGG_HDR_LEN + 90U + PROTO_AGG_CRC32_LEN];
+
+        memset(oversized, 0, sizeof(oversized));
+        oversized[0] = (uint8_t)((PROTO_FRAME_AGG_DATA <<
+                                  PROTO_FRAME_TYPE_SHIFT) |
+                                 (9U << PROTO_SLOT_ID_SHIFT));
+        forged_crc = proto_crc32_ieee(oversized,
+                                      sizeof(oversized) - PROTO_AGG_CRC32_LEN);
+        proto_put_u32_le(&oversized[sizeof(oversized) - PROTO_AGG_CRC32_LEN],
+                         forged_crc);
+        dst = sentinel;
+        check(!proto_decode_agg_data(oversized, sizeof(oversized), &dst),
+              "AGG_DATA decode rejects forged k=9 with valid CRC");
+        check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+              "AGG_DATA sentinel unchanged on forged k=9");
+    }
+
+    dst = sentinel;
+    check(!proto_decode_agg_data(wire, len - 1U, &dst),
+          "AGG_DATA decode rejects len-1");
+    check(!proto_decode_agg_data(wire, len + 1U, &dst),
+          "AGG_DATA decode rejects len+1");
+    check(!proto_decode_agg_data(NULL, len, &dst),
+          "AGG_DATA decode rejects NULL buf");
+    check(!proto_decode_agg_data(wire, len, NULL),
+          "AGG_DATA decode rejects NULL frame");
+    check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+          "AGG_DATA sentinel unchanged on bad lengths/NULL");
+}
+
 int main(void)
 {
     test_crc16_ccitt();
@@ -980,6 +1221,7 @@ int main(void)
     test_join_req_codec();
     test_join_rsp_codec();
     test_local_schedule_math();
+    test_agg_data_codec();
 
     printf("proto_v3_test: PASS\n");
     return EXIT_SUCCESS;

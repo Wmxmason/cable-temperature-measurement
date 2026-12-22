@@ -38,6 +38,16 @@
 #define PROTO_LOCAL_PHASE_COUNT     3U                                         /* 区内交错相位总数（0..2） */
 #define PROTO_L2_MAX_ATTEMPTS       2U                                         /* L2 局部重传最大次数 */
 #define PROTO_INVALID_SF            0xFFU                                      /* 非法超帧编号返回值 */
+#define PROTO_AGG_HDR_LEN           7U                                         /* AGG_DATA 帧头长度（字节） */
+#define PROTO_AGG_CRC32_LEN         4U                                         /* AGG_DATA CRC-32 长度（字节） */
+#define PROTO_AGG_MIN_LEN           21U                                        /* AGG_DATA 最小载荷（k=1） */
+#define PROTO_AGG_MAX_LEN_LRM       51U                                        /* AGG_DATA LRM 最大载荷（k=4） */
+#define PROTO_AGG_MAX_LEN_50K       91U                                        /* AGG_DATA 50k 最大载荷（k=8） */
+#define PROTO_SCHED_VER_MAX         63U                                        /* sched_ver 6 位最大值 */
+#define PROTO_SCHED_VER_SHIFT       2U                                         /* sched_ver 左移位 */
+#define PROTO_SCHED_VER_MASK        0x3FU                                      /* sched_ver 6 位掩码 */
+#define PROTO_AGG_FLAG_LRM_MASK     0x02U                                      /* AGG_DATA LRM 标志掩码 */
+#define PROTO_AGG_FLAG_200K_MASK    0x01U                                      /* AGG_DATA 200 kbps 预留掩码 */
 
 /**
  * @brief V3.0 帧类型枚举（对应 FrameCtrl 字节 bit[7:5]）。
@@ -417,5 +427,49 @@ uint8_t proto_local_l2_retry_sf(uint16_t area_id,
  * @return 含 W_byp 返回 true，否则返回 false。
  */
 bool proto_is_wbyp_superframe(uint32_t sf_idx);
+
+/**
+ * @brief 中继链动态聚合数据帧 AGG_DATA（11 + 10*k 字节 RF 载荷）。
+ */
+typedef struct
+{
+    bool is_bypass;                                                            /* 1=旁路帧，0=常规主路帧 */
+    bool is_lrm;                                                               /* 1=W_byp 5 kbps LRM，0=50 kbps */
+    bool rate_200k;                                                            /* 预留 200 kbps 演进标志 */
+    uint8_t sched_ver;                                                         /* 排程表版本号（0..63） */
+    uint16_t hop_dst;                                                          /* 本跳接收中继编号 */
+    uint16_t hop_src;                                                          /* 本跳发送中继编号 */
+    uint8_t batch_seq;                                                         /* 单跳批次确认序号 */
+    uint8_t record_count;                                                      /* 携带记录条数（50k:1..8, LRM:1..4） */
+    proto_record_t records[PROTO_AGG_MAX_RECORDS_50K];                         /* 标准记录数组 */
+} proto_agg_data_t;
+
+/**
+ * @brief 编码中继链动态聚合数据帧 AGG_DATA（21..91 字节）。
+ * @note 布局：[0] FrameCtrl(type=5, rec_count[4:1], is_bypass[0]),
+ *             [1] (sched_ver[7:2], is_lrm[1], rate_200k[0]),
+ *             [2..3] hop_dst, [4..5] hop_src, [6] batch_seq,
+ *             [7..7+10k-1] k 条标准记录,
+ *             [7+10k..7+10k+3] CRC-32 IEEE（覆盖 [0..7+10k-1]，小端序）。
+ * @param frame   待编码帧指针（sched_ver <= 63，LRM k=1..4，50k k=1..8）。
+ * @param buf     目标缓冲区。
+ * @param max_len 目标缓冲区容量。
+ * @return 成功返回总字节数（11 + 10*k），失败返回 0。
+ */
+size_t proto_encode_agg_data(const proto_agg_data_t *frame,
+                             uint8_t *buf,
+                             size_t max_len);
+
+/**
+ * @brief 解码并校验中继链动态聚合数据帧 AGG_DATA。
+ * @note 校验帧长度、帧类型、LRM/50k 记录数上限及整帧 IEEE CRC-32。
+ * @param buf   源缓冲区。
+ * @param len   源数据字节数。
+ * @param frame 输出帧指针；校验失败时不被修改。
+ * @return 校验通过且解码成功返回 true，否则返回 false。
+ */
+bool proto_decode_agg_data(const uint8_t *buf,
+                           size_t len,
+                           proto_agg_data_t *frame);
 
 #endif                                                                         /* PROTO_V3_H */

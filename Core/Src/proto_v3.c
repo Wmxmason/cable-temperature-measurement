@@ -636,3 +636,154 @@ bool proto_is_wbyp_superframe(uint32_t sf_idx)
 {
     return ((sf_idx % 3U) == 2U);
 }
+
+size_t proto_encode_agg_data(const proto_agg_data_t *frame,
+                             uint8_t *buf,
+                             size_t max_len)
+{
+    uint8_t max_records;
+    size_t body_len;
+    size_t total_len;
+    uint8_t i;
+    uint32_t crc;
+
+    if ((frame == NULL) || (buf == NULL))
+    {
+        return 0U;
+    }
+
+    if (frame->sched_ver > PROTO_SCHED_VER_MAX)
+    {
+        return 0U;
+    }
+
+    max_records = frame->is_lrm ? PROTO_AGG_MAX_RECORDS_LRM :
+                                  PROTO_AGG_MAX_RECORDS_50K;
+    if ((frame->record_count == 0U) || (frame->record_count > max_records))
+    {
+        return 0U;
+    }
+
+    body_len = PROTO_AGG_HDR_LEN +
+               ((size_t)frame->record_count * PROTO_RECORD_SIZE);
+    total_len = body_len + PROTO_AGG_CRC32_LEN;
+    if (max_len < total_len)
+    {
+        return 0U;
+    }
+
+    buf[0] = (uint8_t)(((uint8_t)PROTO_FRAME_AGG_DATA <<
+                        PROTO_FRAME_TYPE_SHIFT) |
+                       ((frame->record_count & PROTO_SLOT_ID_MASK) <<
+                        PROTO_SLOT_ID_SHIFT) |
+                       (frame->is_bypass ? PROTO_FLAG_BIT0_MASK : 0U));
+    buf[1] = (uint8_t)(((frame->sched_ver & PROTO_SCHED_VER_MASK) <<
+                        PROTO_SCHED_VER_SHIFT) |
+                       (frame->is_lrm ? PROTO_AGG_FLAG_LRM_MASK : 0U) |
+                       (frame->rate_200k ? PROTO_AGG_FLAG_200K_MASK : 0U));
+    proto_put_u16_le(&buf[2], frame->hop_dst);
+    proto_put_u16_le(&buf[4], frame->hop_src);
+    buf[6] = frame->batch_seq;
+
+    for (i = 0U; i < frame->record_count; i++)
+    {
+        size_t offset = PROTO_AGG_HDR_LEN + ((size_t)i * PROTO_RECORD_SIZE);
+
+        if (!proto_record_encode(&frame->records[i], &buf[offset]))
+        {
+            return 0U;
+        }
+    }
+
+    crc = proto_crc32_ieee(buf, body_len);
+    proto_put_u32_le(&buf[body_len], crc);
+    return total_len;
+}
+
+bool proto_decode_agg_data(const uint8_t *buf,
+                           size_t len,
+                           proto_agg_data_t *frame)
+{
+    proto_frame_type_t ftype;
+    uint8_t rec_count;
+    bool is_lrm;
+    uint8_t max_records;
+    size_t body_len;
+    size_t expected_len;
+    uint32_t calc_crc;
+    uint32_t wire_crc;
+    proto_agg_data_t tmp;
+    uint8_t i;
+
+    if ((buf == NULL) || (frame == NULL))
+    {
+        return false;
+    }
+
+    if ((len < PROTO_AGG_MIN_LEN) || (len > PROTO_AGG_MAX_LEN_50K))
+    {
+        return false;
+    }
+
+    if (!proto_peek_frame_type(buf, len, &ftype) ||
+        (ftype != PROTO_FRAME_AGG_DATA))
+    {
+        return false;
+    }
+
+    rec_count = (uint8_t)((buf[0] >> PROTO_SLOT_ID_SHIFT) & PROTO_SLOT_ID_MASK);
+    is_lrm = ((buf[1] & PROTO_AGG_FLAG_LRM_MASK) != 0U);
+    max_records = is_lrm ? PROTO_AGG_MAX_RECORDS_LRM :
+                           PROTO_AGG_MAX_RECORDS_50K;
+    if ((rec_count == 0U) || (rec_count > max_records))
+    {
+        return false;
+    }
+
+    body_len = PROTO_AGG_HDR_LEN + ((size_t)rec_count * PROTO_RECORD_SIZE);
+    expected_len = body_len + PROTO_AGG_CRC32_LEN;
+    if (len != expected_len)
+    {
+        return false;
+    }
+
+    calc_crc = proto_crc32_ieee(buf, body_len);
+    wire_crc = proto_get_u32_le(&buf[body_len]);
+    if (calc_crc != wire_crc)
+    {
+        return false;
+    }
+
+    tmp.is_bypass = ((buf[0] & PROTO_FLAG_BIT0_MASK) != 0U);
+    tmp.is_lrm = is_lrm;
+    tmp.rate_200k = ((buf[1] & PROTO_AGG_FLAG_200K_MASK) != 0U);
+    tmp.sched_ver = (uint8_t)((buf[1] >> PROTO_SCHED_VER_SHIFT) &
+                              PROTO_SCHED_VER_MASK);
+    tmp.hop_dst = proto_get_u16_le(&buf[2]);
+    tmp.hop_src = proto_get_u16_le(&buf[4]);
+    tmp.batch_seq = buf[6];
+    tmp.record_count = rec_count;
+
+    for (i = 0U; i < rec_count; i++)
+    {
+        size_t offset = PROTO_AGG_HDR_LEN + ((size_t)i * PROTO_RECORD_SIZE);
+
+        if (!proto_record_decode(&buf[offset], &tmp.records[i]))
+        {
+            return false;
+        }
+    }
+
+    for (i = rec_count; i < PROTO_AGG_MAX_RECORDS_50K; i++)
+    {
+        tmp.records[i].area_id = 0U;
+        tmp.records[i].sensor_id = 0U;
+        tmp.records[i].temp_centi_c = 0;
+        tmp.records[i].hum_centi_pct = 0U;
+        tmp.records[i].seq12 = 0U;
+        tmp.records[i].age4 = 0U;
+    }
+
+    *frame = tmp;
+    return true;
+}
