@@ -35,6 +35,9 @@
 #define PROTO_JOIN_REQ_LEN          5U                                         /* JOIN_REQ 载荷长度（字节） */
 #define PROTO_JOIN_RSP_LEN          9U                                         /* JOIN_RSP 载荷长度（字节） */
 #define PROTO_OCCUPIED_MASK_ALL     0x01FFU                                    /* 9 槽位全占满掩码（bit0..8） */
+#define PROTO_LOCAL_PHASE_COUNT     3U                                         /* 区内交错相位总数（0..2） */
+#define PROTO_L2_MAX_ATTEMPTS       2U                                         /* L2 局部重传最大次数 */
+#define PROTO_INVALID_SF            0xFFU                                      /* 非法超帧编号返回值 */
 
 /**
  * @brief V3.0 帧类型枚举（对应 FrameCtrl 字节 bit[7:5]）。
@@ -378,5 +381,41 @@ size_t proto_encode_join_rsp(const proto_join_rsp_t *frame,
 bool proto_decode_join_rsp(const uint8_t *buf,
                            size_t len,
                            proto_join_rsp_t *frame);
+
+/**
+ * @brief 计算指定区域中继的区内射频信道编号（四频复用）。
+ * @param area_id 区域中继编号。
+ * @return 信道编号（0..3，对应 f0..f3）。
+ */
+uint8_t proto_local_channel(uint16_t area_id);
+
+/**
+ * @brief 计算指定区域与槽位的标称 L1 上报超帧编号（三相交错）。
+ * @note 公式：SF_nom = (3 * slot_id + area_id % 3) % 30。
+ * @param area_id 区域中继编号。
+ * @param slot_id 区内槽位号（0..8）。
+ * @return 标称超帧编号（0..29）；slot_id >= 9 时返回 PROTO_INVALID_SF。
+ */
+uint8_t proto_local_sf_nom(uint16_t area_id, uint8_t slot_id);
+
+/**
+ * @brief 计算指定区域、槽位及重传次数的 L2 局部重传超帧编号。
+ * @note 公式：SF_retry = (SF_nom + attempt) % 30，attempt 仅允许 1 或 2。
+ * @param area_id 区域中继编号。
+ * @param slot_id 区内槽位号（0..8）。
+ * @param attempt 重传序号（1 或 2）。
+ * @return 重传超帧编号（0..29）；参数越界时返回 PROTO_INVALID_SF。
+ */
+uint8_t proto_local_l2_retry_sf(uint16_t area_id,
+                                uint8_t slot_id,
+                                uint8_t attempt);
+
+/**
+ * @brief 判断指定超帧是否包含旁路合并窗口 W_byp。
+ * @note 每 3 个超帧（3.0 s）的末帧（sf_idx % 3 == 2）将 P24..P29 合并为 W_byp。
+ * @param sf_idx 超帧序号（0..29 或连续递增序号）。
+ * @return 含 W_byp 返回 true，否则返回 false。
+ */
+bool proto_is_wbyp_superframe(uint32_t sf_idx);
 
 #endif                                                                         /* PROTO_V3_H */

@@ -847,6 +847,123 @@ static void test_join_rsp_codec(void)
           "JOIN_RSP sentinel unchanged on bad args");
 }
 
+static void test_local_schedule_math(void)
+{
+    uint16_t area;
+    uint16_t other;
+    uint8_t slot;
+    uint8_t attempt;
+    uint8_t wbyp_count;
+    uint32_t sf_idx;
+    bool found_repeat;
+
+    /* 穷举 area_id=0..23：验证信道周期、同区 27/30 无碰撞。 */
+    for (area = 0U; area < 24U; area++)
+    {
+        uint32_t used_mask = 0UL;
+        uint8_t used_count = 0U;
+
+        check(proto_local_channel(area) == (uint8_t)(area % 4U),
+              "local channel cycles 0,1,2,3");
+
+        for (slot = 0U; slot < PROTO_MAX_SENSORS_PER_AREA; slot++)
+        {
+            uint8_t sf_nom = proto_local_sf_nom(area, slot);
+            uint32_t bit;
+
+            check(sf_nom < PROTO_SUPERFRAMES_PER_CYCLE,
+                  "SF_nom in range 0..29");
+            bit = 1UL << sf_nom;
+            check((used_mask & bit) == 0UL,
+                  "L1 SF_nom must not collide in same area");
+            used_mask |= bit;
+            used_count++;
+
+            for (attempt = 1U; attempt <= PROTO_L2_MAX_ATTEMPTS; attempt++)
+            {
+                uint8_t sf_retry = proto_local_l2_retry_sf(area, slot, attempt);
+
+                check(sf_retry < PROTO_SUPERFRAMES_PER_CYCLE,
+                      "L2 retry SF in range 0..29");
+                bit = 1UL << sf_retry;
+                check((used_mask & bit) == 0UL,
+                      "L2 retry SF must not collide with L1 or L2 in area");
+                used_mask |= bit;
+                used_count++;
+            }
+        }
+
+        check(used_count == 27U, "exact 27 distinct SFs used per 30 s cycle");
+    }
+
+    /* 验证 12 跳复用隔离：差值 < 12 必不同频或 L1 超帧完全不相交。 */
+    found_repeat = false;
+    for (area = 0U; area < 24U; area++)
+    {
+        uint32_t l1_mask_a = 0UL;
+
+        for (slot = 0U; slot < PROTO_MAX_SENSORS_PER_AREA; slot++)
+        {
+            l1_mask_a |= (1UL << proto_local_sf_nom(area, slot));
+        }
+
+        for (other = (uint16_t)(area + 1U); other < 24U; other++)
+        {
+            uint32_t l1_mask_b = 0UL;
+            bool same_ch = (proto_local_channel(area) ==
+                            proto_local_channel(other));
+
+            for (slot = 0U; slot < PROTO_MAX_SENSORS_PER_AREA; slot++)
+            {
+                l1_mask_b |= (1UL << proto_local_sf_nom(other, slot));
+            }
+
+            if ((uint16_t)(other - area) < 12U)
+            {
+                check((!same_ch) || ((l1_mask_a & l1_mask_b) == 0UL),
+                      "12-hop isolation violated for distance < 12");
+            }
+            else if ((uint16_t)(other - area) == 12U)
+            {
+                check(same_ch && (l1_mask_a == l1_mask_b),
+                      "exact first repeat at distance 12 (lcm(4,3)=12)");
+                found_repeat = true;
+            }
+        }
+    }
+    check(found_repeat, "verified distance-12 repeat pair");
+
+    /* 非法槽位与非法重传次数必须返回 PROTO_INVALID_SF。 */
+    check(proto_local_sf_nom(0U, 9U) == PROTO_INVALID_SF,
+          "sf_nom rejects slot_id=9");
+    check(proto_local_sf_nom(0U, 255U) == PROTO_INVALID_SF,
+          "sf_nom rejects slot_id=255");
+    check(proto_local_l2_retry_sf(0U, 9U, 1U) == PROTO_INVALID_SF,
+          "l2_retry_sf rejects slot_id=9");
+    check(proto_local_l2_retry_sf(0U, 255U, 1U) == PROTO_INVALID_SF,
+          "l2_retry_sf rejects slot_id=255");
+    check(proto_local_l2_retry_sf(0U, 0U, 0U) == PROTO_INVALID_SF,
+          "l2_retry_sf rejects attempt=0");
+    check(proto_local_l2_retry_sf(0U, 0U, 3U) == PROTO_INVALID_SF,
+          "l2_retry_sf rejects attempt=3");
+    check(proto_local_l2_retry_sf(0U, 0U, 255U) == PROTO_INVALID_SF,
+          "l2_retry_sf rejects attempt=255");
+
+    /* 验证 W_byp 超帧分布：每 30 s 周期恰有 10 个（2, 5, ..., 29）。 */
+    wbyp_count = 0U;
+    for (sf_idx = 0U; sf_idx < 60U; sf_idx++)
+    {
+        bool is_wbyp = proto_is_wbyp_superframe(sf_idx);
+
+        check(is_wbyp == ((sf_idx % 3U) == 2U), "W_byp occurs every 3rd SF");
+        if ((sf_idx < PROTO_SUPERFRAMES_PER_CYCLE) && is_wbyp)
+        {
+            wbyp_count++;
+        }
+    }
+    check(wbyp_count == 10U, "exact 10 W_byp superframes per 30 s cycle");
+}
+
 int main(void)
 {
     test_crc16_ccitt();
@@ -862,6 +979,7 @@ int main(void)
     test_area_bcn_codec();
     test_join_req_codec();
     test_join_rsp_codec();
+    test_local_schedule_math();
 
     printf("proto_v3_test: PASS\n");
     return EXIT_SUCCESS;

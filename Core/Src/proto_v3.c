@@ -590,3 +590,49 @@ bool proto_decode_join_rsp(const uint8_t *buf,
     frame->phase_err_ticks = proto_get_i16_le(&buf[7]);
     return true;
 }
+
+uint8_t proto_local_channel(uint16_t area_id)
+{
+    return (uint8_t)(area_id % PROTO_CHANNEL_COUNT);
+}
+
+uint8_t proto_local_sf_nom(uint16_t area_id, uint8_t slot_id)
+{
+    uint32_t sf_nom;
+
+    if (slot_id >= PROTO_MAX_SENSORS_PER_AREA)
+    {
+        return PROTO_INVALID_SF;
+    }
+
+    sf_nom = ((3U * (uint32_t)slot_id) +
+              ((uint32_t)area_id % PROTO_LOCAL_PHASE_COUNT)) %
+             PROTO_SUPERFRAMES_PER_CYCLE;
+    return (uint8_t)sf_nom;
+}
+
+uint8_t proto_local_l2_retry_sf(uint16_t area_id,
+                                uint8_t slot_id,
+                                uint8_t attempt)
+{
+    uint8_t sf_nom;
+
+    if ((attempt == 0U) || (attempt > PROTO_L2_MAX_ATTEMPTS))
+    {
+        return PROTO_INVALID_SF;
+    }
+
+    sf_nom = proto_local_sf_nom(area_id, slot_id);
+    if (sf_nom == PROTO_INVALID_SF)
+    {
+        return PROTO_INVALID_SF;
+    }
+
+    return (uint8_t)(((uint32_t)sf_nom + (uint32_t)attempt) %
+                     PROTO_SUPERFRAMES_PER_CYCLE);
+}
+
+bool proto_is_wbyp_superframe(uint32_t sf_idx)
+{
+    return ((sf_idx % 3U) == 2U);
+}
