@@ -94,4 +94,28 @@ int rf_link_recv_ts(uint8_t *buf,
                     int8_t *rssi_dbm,
                     uint32_t *rx_sfd_rat_tick);
 
+/**
+ * @brief 在当前信道上同槽链式执行发送并立即切入接收（免频综重锁）
+ *
+ * 以 bFsOff = 0 将 CMD_PROP_TX 与 CMD_PROP_RX 链接执行，发送完成后按
+ * TRIG_REL_PREVEND 相对 TX 结束时刻等待最多 rx_timeout_ms 接收应答帧；
+ * 返回前无论成败均会复位链式字段与接收触发器配置。
+ *
+ * @param tx_payload      待发送有效载荷指针，不可为 NULL
+ * @param tx_len          待发送字节数，范围 1 ~ RF_LINK_MAX_PAYLOAD
+ * @param rx_buf          接收应答帧的输出缓冲区指针，不可为 NULL
+ * @param rx_max_len      接收缓冲区最大容量（字节），须大于 0
+ * @param rx_timeout_ms   发送结束后的接收超时时间（毫秒），范围 1 ~ 500000
+ * @param rssi_dbm        可选输出参数，返回应答帧 RSSI（dBm），可传 NULL
+ * @param rx_sfd_rat_tick 可选输出参数，返回应答帧 SFD 的 4 MHz RAT 戳，可传 NULL
+ * @return >0 实际接收字节数；0 TX 成功但 RX 超时；-1 未初始化/参数非法/TX 失败/RX 异常
+ */
+int rf_link_tx_then_rx(const uint8_t *tx_payload,
+                       uint8_t tx_len,
+                       uint8_t *rx_buf,
+                       uint8_t rx_max_len,
+                       uint32_t rx_timeout_ms,
+                       int8_t *rssi_dbm,
+                       uint32_t *rx_sfd_rat_tick);
+
 #endif                                                                         /* RF_LINK_H */

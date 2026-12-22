@@ -413,10 +413,14 @@ typedef void (*RF_Callback)(RF_Handle h, RF_CmdHandle ch, RF_EventMask e);
 #define TRIG_ABSTIME              2U
 #define TRIG_REL_SUBMIT           3U
 #define TRIG_REL_START            4U
+#define TRIG_REL_PREVSTART        5U
+#define TRIG_REL_FIRSTSTART       6U
+#define TRIG_REL_PREVEND          7U
 #define TRIG_PAST_BM              0x80U
 
 #define COND_ALWAYS               0U
 #define COND_NEVER                1U
+#define COND_STOP_ON_FALSE        2U
 
 #define DONE_OK                   0x0400U
 #define DONE_TIMEOUT              0x0403U

@@ -334,3 +334,67 @@ int rf_link_recv(uint8_t *buf,
                            rssi_dbm,
                            NULL);
 }
+
+int rf_link_tx_then_rx(const uint8_t *tx_payload,
+                       uint8_t tx_len,
+                       uint8_t *rx_buf,
+                       uint8_t rx_max_len,
+                       uint32_t rx_timeout_ms,
+                       int8_t *rssi_dbm,
+                       uint32_t *rx_sfd_rat_tick)
+{
+    uint16_t tx_status;
+    uint16_t rx_status;
+
+    if (rf_handle == NULL || tx_payload == NULL || tx_len == 0U ||
+        tx_len > RF_LINK_MAX_PAYLOAD || rx_buf == NULL || rx_max_len == 0U ||
+        rx_timeout_ms == 0U || rx_timeout_ms > RF_LINK_MAX_TIMEOUT_MS)
+    {
+        return -1;
+    }
+
+    rf_link_drain_finished_entries();
+
+    RF_cmdPropTx.status = 0U;
+    RF_cmdPropTx.pktLen = tx_len;
+    RF_cmdPropTx.pPkt = (uint8_t *)tx_payload;
+    RF_cmdPropTx.pktConf.bFsOff = 0U;
+    RF_cmdPropTx.startTrigger.triggerType = TRIG_NOW;
+    RF_cmdPropTx.startTrigger.pastTrig = 0U;
+    RF_cmdPropTx.pNextOp = (rfc_radioOp_t *)&RF_cmdPropRx;
+    RF_cmdPropTx.condition.rule = COND_STOP_ON_FALSE;
+
+    RF_cmdPropRx.status = 0U;
+    RF_cmdPropRx.pNextOp = NULL;
+    RF_cmdPropRx.condition.rule = COND_NEVER;
+    RF_cmdPropRx.pktConf.bFsOff = 0U;
+    RF_cmdPropRx.startTrigger.triggerType = TRIG_NOW;
+    RF_cmdPropRx.startTrigger.pastTrig = 0U;
+    RF_cmdPropRx.endTrigger.triggerType = TRIG_REL_PREVEND;
+    RF_cmdPropRx.endTime = rx_timeout_ms * RF_LINK_RAT_TICKS_PER_MS;
+    RF_cmdPropRx.pOutput = (uint8_t *)&rx_output;
+
+    (void)RF_runCmd(rf_handle,
+                    (RF_Op *)&RF_cmdPropTx,
+                    RF_PriorityNormal,
+                    NULL,
+                    0U);
+
+    RF_cmdPropTx.pNextOp = NULL;
+    RF_cmdPropTx.condition.rule = COND_NEVER;
+    RF_cmdPropRx.endTrigger.triggerType = TRIG_REL_START;
+
+    tx_status = RF_cmdPropTx.status;
+    rx_status = RF_cmdPropRx.status;
+    if (tx_status != PROP_DONE_OK)
+    {
+        rf_link_drain_finished_entries();
+        return -1;
+    }
+
+    return rf_link_finish_rx_cmd(rx_status,
+                                 rx_buf,
+                                 rx_max_len,
+                                 rssi_dbm,
+                                 rx_sfd_rat_tick);
+}

@@ -47,6 +47,9 @@ typedef struct
     uint32_t run_cmd_calls;
     uint16_t last_cmd_no;
     uint16_t next_cmd_status;
+    uint16_t next_rx_status;
+    uint32_t chain_tx_executed;
+    uint32_t chain_rx_executed;
     bool inject_rx_on_run;
     uint8_t inject_pkt_len;
     uint8_t inject_payload[RF_LINK_MAX_PAYLOAD + 4U];
@@ -55,9 +58,12 @@ typedef struct
     uint8_t inject_status_byte;
     uint8_t inject_entry_status;
     uint32_t mock_rat_time;
+    rfc_radioOp_t *captured_tx_pnext;
     uint32_t captured_tx_pnext_nonzero;
     uint8_t captured_tx_cond_rule;
     uint8_t captured_tx_fs_off;
+    uint8_t captured_tx_start_trig;
+    uint8_t captured_tx_start_past;
     uint32_t captured_rx_pnext_nonzero;
     uint8_t captured_rx_cond_rule;
     uint8_t captured_rx_fs_off;
@@ -156,6 +162,29 @@ void RF_yield(RF_Handle h)
     g_rf.last_yield_handle = h;
 }
 
+static void mock_capture_rx_fields(void)
+{
+    g_rf.captured_rx_pnext_nonzero = (RF_cmdPropRx.pNextOp != NULL) ? 1U : 0U;
+    g_rf.captured_rx_cond_rule = (uint8_t)RF_cmdPropRx.condition.rule;
+    g_rf.captured_rx_fs_off = (uint8_t)RF_cmdPropRx.pktConf.bFsOff;
+    g_rf.captured_rx_start_trig = (uint8_t)RF_cmdPropRx.startTrigger.triggerType;
+    g_rf.captured_rx_start_past = (uint8_t)RF_cmdPropRx.startTrigger.pastTrig;
+    g_rf.captured_rx_end_trig = (uint8_t)RF_cmdPropRx.endTrigger.triggerType;
+    g_rf.captured_rx_end_time = RF_cmdPropRx.endTime;
+    g_rf.captured_rx_poutput = RF_cmdPropRx.pOutput;
+
+    if (g_rf.inject_rx_on_run)
+    {
+        mock_write_entry(g_q.head,
+                         g_rf.inject_entry_status,
+                         g_rf.inject_pkt_len,
+                         g_rf.inject_payload,
+                         g_rf.inject_rssi,
+                         g_rf.inject_rat_tick,
+                         g_rf.inject_status_byte);
+    }
+}
+
 RF_EventMask RF_runCmd(RF_Handle h,
                        RF_Op *pOp,
                        RF_Priority ePri,
@@ -170,34 +199,34 @@ RF_EventMask RF_runCmd(RF_Handle h,
 
     g_rf.run_cmd_calls++;
     g_rf.last_cmd_no = pOp->commandNo;
+    g_rf.chain_tx_executed = 0U;
+    g_rf.chain_rx_executed = 0U;
 
     if (pOp->commandNo == CMD_PROP_TX)
     {
+        g_rf.captured_tx_pnext = RF_cmdPropTx.pNextOp;
         g_rf.captured_tx_pnext_nonzero = (RF_cmdPropTx.pNextOp != NULL) ? 1U : 0U;
         g_rf.captured_tx_cond_rule = (uint8_t)RF_cmdPropTx.condition.rule;
         g_rf.captured_tx_fs_off = (uint8_t)RF_cmdPropTx.pktConf.bFsOff;
+        g_rf.captured_tx_start_trig = (uint8_t)RF_cmdPropTx.startTrigger.triggerType;
+        g_rf.captured_tx_start_past = (uint8_t)RF_cmdPropTx.startTrigger.pastTrig;
+        g_rf.chain_tx_executed = 1U;
+        pOp->status = g_rf.next_cmd_status;
+
+        if (RF_cmdPropTx.pNextOp != NULL &&
+            RF_cmdPropTx.condition.rule == COND_STOP_ON_FALSE &&
+            pOp->status == PROP_DONE_OK &&
+            RF_cmdPropTx.pNextOp == (rfc_radioOp_t *)&RF_cmdPropRx)
+        {
+            g_rf.chain_rx_executed = 1U;
+            mock_capture_rx_fields();
+            RF_cmdPropRx.status = g_rf.next_rx_status;
+        }
+        return 0U;
     }
     else if (pOp->commandNo == CMD_PROP_RX)
     {
-        g_rf.captured_rx_pnext_nonzero = (RF_cmdPropRx.pNextOp != NULL) ? 1U : 0U;
-        g_rf.captured_rx_cond_rule = (uint8_t)RF_cmdPropRx.condition.rule;
-        g_rf.captured_rx_fs_off = (uint8_t)RF_cmdPropRx.pktConf.bFsOff;
-        g_rf.captured_rx_start_trig = (uint8_t)RF_cmdPropRx.startTrigger.triggerType;
-        g_rf.captured_rx_start_past = (uint8_t)RF_cmdPropRx.startTrigger.pastTrig;
-        g_rf.captured_rx_end_trig = (uint8_t)RF_cmdPropRx.endTrigger.triggerType;
-        g_rf.captured_rx_end_time = RF_cmdPropRx.endTime;
-        g_rf.captured_rx_poutput = RF_cmdPropRx.pOutput;
-
-        if (g_rf.inject_rx_on_run)
-        {
-            mock_write_entry(g_q.head,
-                             g_rf.inject_entry_status,
-                             g_rf.inject_pkt_len,
-                             g_rf.inject_payload,
-                             g_rf.inject_rssi,
-                             g_rf.inject_rat_tick,
-                             g_rf.inject_status_byte);
-        }
+        mock_capture_rx_fields();
     }
 
     pOp->status = g_rf.next_cmd_status;
@@ -260,6 +289,7 @@ static void test_uninitialized_apis(void)
     assert(!rf_link_send(buf, 4U));
     assert(rf_link_recv(buf, (uint8_t)sizeof(buf), 10U, &rssi) == -1);
     assert(rf_link_recv_ts(buf, (uint8_t)sizeof(buf), 10U, &rssi, &ts) == -1);
+    assert(rf_link_tx_then_rx(buf, 4U, buf, (uint8_t)sizeof(buf), 10U, &rssi, &ts) == -1);
     assert(g_rf.run_cmd_calls == 0U);
 }
 
@@ -563,6 +593,154 @@ static void test_recv_ts_statuses_and_drain(void)
     assert(g_q.next_entry_calls == before_next + 2U);
 }
 
+static void test_tx_then_rx(void)
+{
+    uint8_t tx_buf[RF_LINK_MAX_PAYLOAD];
+    uint8_t rx_buf[RF_LINK_MAX_PAYLOAD + 4U];
+    int8_t rssi = 0;
+    uint32_t ts = 0U;
+    uint32_t before_calls;
+    uint32_t before_next;
+    int ret;
+
+    memset(tx_buf, 0x3CU, sizeof(tx_buf));
+    memset(rx_buf, 0xAA, sizeof(rx_buf));
+
+    /* Invalid parameter boundaries must reject without calling RF_runCmd. */
+    before_calls = g_rf.run_cmd_calls;
+    assert(rf_link_tx_then_rx(NULL, 4U, rx_buf, 16U, 20U, &rssi, &ts) == -1);
+    assert(rf_link_tx_then_rx(tx_buf, 0U, rx_buf, 16U, 20U, &rssi, &ts) == -1);
+    assert(rf_link_tx_then_rx(tx_buf,
+                              (uint8_t)(RF_LINK_MAX_PAYLOAD + 1U),
+                              rx_buf,
+                              16U,
+                              20U,
+                              &rssi,
+                              &ts) == -1);
+    assert(rf_link_tx_then_rx(tx_buf, 4U, NULL, 16U, 20U, &rssi, &ts) == -1);
+    assert(rf_link_tx_then_rx(tx_buf, 4U, rx_buf, 0U, 20U, &rssi, &ts) == -1);
+    assert(rf_link_tx_then_rx(tx_buf, 4U, rx_buf, 16U, 0U, &rssi, &ts) == -1);
+    assert(rf_link_tx_then_rx(tx_buf, 4U, rx_buf, 16U, 500001U, &rssi, &ts) == -1);
+    assert(g_rf.run_cmd_calls == before_calls);
+
+    /* Normal chained TX -> RX without FS relock */
+    g_rf.inject_rx_on_run = true;
+    g_rf.inject_entry_status = DATA_ENTRY_FINISHED;
+    g_rf.inject_pkt_len = 7U;
+    memcpy(g_rf.inject_payload, "ACKDATA", 7U);
+    g_rf.inject_rssi = -79;
+    g_rf.inject_rat_tick = 0x55AA1234U;
+    g_rf.next_cmd_status = PROP_DONE_OK;
+    g_rf.next_rx_status = PROP_DONE_OK;
+
+    before_next = g_q.next_entry_calls;
+    ret = rf_link_tx_then_rx(tx_buf,
+                             12U,
+                             rx_buf,
+                             (uint8_t)sizeof(rx_buf),
+                             30U,
+                             &rssi,
+                             &ts);
+    assert(ret == 7);
+    assert(memcmp(rx_buf, "ACKDATA", 7U) == 0);
+    assert(rssi == -79);
+    assert(ts == 0x55AA1234U);
+    assert(g_rf.last_cmd_no == CMD_PROP_TX);
+    assert(g_rf.chain_tx_executed == 1U);
+    assert(g_rf.chain_rx_executed == 1U);
+    assert(g_rf.captured_tx_pnext == (rfc_radioOp_t *)&RF_cmdPropRx);
+    assert(g_rf.captured_tx_cond_rule == COND_STOP_ON_FALSE);
+    assert(g_rf.captured_tx_fs_off == 0U);
+    assert(g_rf.captured_tx_start_trig == TRIG_NOW);
+    assert(g_rf.captured_tx_start_past == 0U);
+    assert(g_rf.captured_rx_pnext_nonzero == 0U);
+    assert(g_rf.captured_rx_cond_rule == COND_NEVER);
+    assert(g_rf.captured_rx_fs_off == 0U);
+    assert(g_rf.captured_rx_start_trig == TRIG_NOW);
+    assert(g_rf.captured_rx_start_past == 0U);
+    assert(g_rf.captured_rx_end_trig == TRIG_REL_PREVEND);
+    assert(g_rf.captured_rx_end_time == 30U * RF_LINK_RAT_TICKS_PER_MS);
+    assert(g_rf.captured_rx_poutput != NULL);
+    assert(g_q.next_entry_calls == before_next + 1U);
+
+    /* Chaining fields must be reset immediately on return */
+    assert(RF_cmdPropTx.pNextOp == NULL);
+    assert(RF_cmdPropTx.condition.rule == COND_NEVER);
+    assert(RF_cmdPropRx.endTrigger.triggerType == TRIG_REL_START);
+
+    /* Follow-up standalone TX remains unchained */
+    g_rf.next_cmd_status = PROP_DONE_OK;
+    assert(rf_link_send(tx_buf, 8U));
+    assert(g_rf.chain_tx_executed == 1U);
+    assert(g_rf.chain_rx_executed == 0U);
+    assert(g_rf.captured_tx_pnext == NULL);
+    assert(g_rf.captured_tx_cond_rule == COND_NEVER);
+
+    /* TX OK + RX timeout -> 0 */
+    g_rf.inject_rx_on_run = false;
+    g_rf.next_cmd_status = PROP_DONE_OK;
+    g_rf.next_rx_status = PROP_DONE_RXTIMEOUT;
+    assert(rf_link_tx_then_rx(tx_buf, 6U, rx_buf, 16U, 15U, &rssi, &ts) == 0);
+    assert(g_rf.chain_rx_executed == 1U);
+
+    /* TX OK + PROP_DONE_ENDED with FINISHED packet -> len + timestamp */
+    g_rf.inject_rx_on_run = true;
+    g_rf.inject_entry_status = DATA_ENTRY_FINISHED;
+    g_rf.inject_pkt_len = 4U;
+    memcpy(g_rf.inject_payload, "END!", 4U);
+    g_rf.inject_rssi = -64;
+    g_rf.inject_rat_tick = 0x0F1E2D3CU;
+    g_rf.next_rx_status = PROP_DONE_ENDED;
+    ret = rf_link_tx_then_rx(tx_buf, 6U, rx_buf, 16U, 15U, &rssi, &ts);
+    assert(ret == 4);
+    assert(memcmp(rx_buf, "END!", 4U) == 0);
+    assert(rssi == -64);
+    assert(ts == 0x0F1E2D3CU);
+
+    /* TX OK + PROP_DONE_ENDED with PENDING entry -> 0 */
+    g_rf.inject_rx_on_run = false;
+    mock_write_entry(g_q.head, DATA_ENTRY_PENDING, 0U, NULL, 0, 0U, 0U);
+    g_rf.next_rx_status = PROP_DONE_ENDED;
+    assert(rf_link_tx_then_rx(tx_buf, 6U, rx_buf, 16U, 15U, &rssi, &ts) == 0);
+
+    /* TX failure -> -1, RX skipped, chaining fields reset */
+    g_rf.next_cmd_status = PROP_ERROR_TXUNF;
+    g_rf.next_rx_status = PROP_DONE_OK;
+    assert(rf_link_tx_then_rx(tx_buf, 6U, rx_buf, 16U, 15U, &rssi, &ts) == -1);
+    assert(g_rf.chain_tx_executed == 1U);
+    assert(g_rf.chain_rx_executed == 0U);
+    assert(RF_cmdPropTx.pNextOp == NULL);
+    assert(RF_cmdPropTx.condition.rule == COND_NEVER);
+    assert(RF_cmdPropRx.endTrigger.triggerType == TRIG_REL_START);
+
+    /* TX OK + RX buffer too small -> -1, no overwrite, entry freed */
+    memset(rx_buf, 0xDD, sizeof(rx_buf));
+    g_rf.inject_rx_on_run = true;
+    g_rf.inject_entry_status = DATA_ENTRY_FINISHED;
+    g_rf.inject_pkt_len = 8U;
+    g_rf.next_cmd_status = PROP_DONE_OK;
+    g_rf.next_rx_status = PROP_DONE_OK;
+    before_next = g_q.next_entry_calls;
+    assert(rf_link_tx_then_rx(tx_buf, 6U, rx_buf, 7U, 15U, &rssi, &ts) == -1);
+    assert(g_q.next_entry_calls == before_next + 1U);
+    assert(rx_buf[0] == 0xDD);
+
+    /* Dirty FINISHED + UNFINISHED entries drained prior to chained TX -> RX */
+    g_rf.inject_rx_on_run = false;
+    g_rf.next_rx_status = PROP_DONE_RXTIMEOUT;
+    mock_write_entry(g_q.head, DATA_ENTRY_FINISHED, 2U, NULL, 0, 0U, 0U);
+    mock_write_entry((uint8_t)((g_q.head + 1U) % MOCK_QUEUE_CAPACITY),
+                     DATA_ENTRY_UNFINISHED,
+                     2U,
+                     NULL,
+                     0,
+                     0U,
+                     0U);
+    before_next = g_q.next_entry_calls;
+    assert(rf_link_tx_then_rx(tx_buf, 6U, rx_buf, 16U, 15U, &rssi, &ts) == 0);
+    assert(g_q.next_entry_calls == before_next + 2U);
+}
+
 int main(void)
 {
     mock_reset_rf_commands();
@@ -575,6 +753,7 @@ int main(void)
     test_send();
     test_recv_ts_normal_and_boundaries();
     test_recv_ts_statuses_and_drain();
+    test_tx_then_rx();
 
     printf("rf_link_test: PASS\n");
     return 0;
