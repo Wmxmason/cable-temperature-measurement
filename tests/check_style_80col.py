@@ -3,9 +3,18 @@
 
 import os
 import sys
+import unicodedata
 
 TARGET_COL = 80
 DEFAULT_DIRS = ("Core", "Driver", "Middlewares", "Tasks", "tests")
+
+
+def visual_width(text):
+    """Return 1-based visual display column width (East Asian W/F = 2)."""
+    width = 0
+    for ch in text:
+        width += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return width
 
 
 def check_file(path):
@@ -16,6 +25,13 @@ def check_file(path):
     with open(path, "r", encoding="utf-8", errors="replace") as handle:
         for lineno, raw_line in enumerate(handle, start=1):
             line = raw_line.rstrip("\r\n")
+            if "\t" in line:
+                tab_idx = line.find("\t")
+                tab_col = visual_width(line[:tab_idx]) + 1
+                violations.append(
+                    f"{path}:{lineno}:{tab_col}: tab character is not allowed; "
+                    "use 4 spaces for indentation"
+                )
             i = 0
             n = len(line)
             in_str = False
@@ -61,8 +77,9 @@ def check_file(path):
                     continue
 
                 if ch == "/" and i + 1 < n and line[i + 1] == "/":
+                    col = visual_width(line[:i]) + 1
                     violations.append(
-                        f"{path}:{lineno}:{i + 1}: C++ '//' comment is not allowed; "
+                        f"{path}:{lineno}:{col}: C++ '//' comment is not allowed; "
                         "use '/* ... */' (col 80 for trailing or standalone line)"
                     )
                     break
@@ -70,6 +87,7 @@ def check_file(path):
                 if ch == "/" and i + 1 < n and line[i + 1] == "*":
                     prefix = line[:i]
                     end = line.find("*/", i + 2)
+                    col = visual_width(prefix) + 1
 
                     if prefix.strip() == "":
                         if end == -1:
@@ -80,30 +98,30 @@ def check_file(path):
 
                     if end == -1:
                         violations.append(
-                            f"{path}:{lineno}:{i + 1}: multi-line comment must not start "
+                            f"{path}:{lineno}:{col}: multi-line comment must not start "
                             "after code; move to standalone lines"
                         )
                         in_block = True
                         break
 
                     suffix = line[end + 2 :]
-                    if suffix.strip() == "":
-                        col = i + 1
-                        if "\t" in prefix:
-                            violations.append(
-                                f"{path}:{lineno}:{col}: tab character before trailing comment; "
-                                "use spaces padded to column 80"
-                            )
-                        elif col != TARGET_COL:
-                            violations.append(
-                                f"{path}:{lineno}:{col}: trailing comment starts at col {col}, "
-                                f"expected col {TARGET_COL}"
-                            )
-                        elif i == 0 or prefix[-1] != " ":
-                            violations.append(
-                                f"{path}:{lineno}:{col}: trailing comment must be preceded "
-                                "by at least one space"
-                            )
+                    if suffix.strip() != "":
+                        violations.append(
+                            f"{path}:{lineno}:{col}: mid-line comment after code is "
+                            "not allowed; move to standalone line or trailing col 80"
+                        )
+                    elif "\t" in prefix:
+                        pass
+                    elif col != TARGET_COL:
+                        violations.append(
+                            f"{path}:{lineno}:{col}: trailing comment starts at col {col}, "
+                            f"expected col {TARGET_COL}"
+                        )
+                    elif i == 0 or prefix[-1] != " ":
+                        violations.append(
+                            f"{path}:{lineno}:{col}: trailing comment must be preceded "
+                            "by at least one space"
+                        )
                     i = end + 2
                     continue
 
