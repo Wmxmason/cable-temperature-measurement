@@ -118,4 +118,31 @@ if ($armOutput -match "(?i)\bwarning\s*#") {
     throw "TI armcl emitted compiler warnings; zero warnings required."
 }
 
+foreach ($uartMode in @(0, 1)) {
+    $ArmVariantArgs = @(
+        "-mv7M3", "--code_state=16", "--float_support=vfplib", "-me"
+    )
+    foreach ($inc in $ArmIncludes) {
+        $ArmVariantArgs += "--include_path=$inc"
+    }
+    $ArmVariantArgs += @(
+        "--define=DeviceFamily_CC13X0",
+        "--define=CTM_ENABLE_UART_LOG=$uartMode",
+        "-g",
+        "--diag_warning=225",
+        "--diag_warning=255",
+        "--diag_wrap=off",
+        "--display_error_number",
+        "--gen_func_subsections=on",
+        "--preproc_with_compile",
+        "--obj_directory=$ArmObjDir",
+        "--cmd_file=$CompilerOpt",
+        (Join-Path $RepoRoot "Tasks\Src\temperature_task.c")
+    )
+    $variantOut = Invoke-Checked -Label "TI armcl Variant Check (CTM_ENABLE_UART_LOG=$uartMode)" -FilePath $ArmclExe -Arguments $ArmVariantArgs
+    if ($variantOut -match "(?i)\bwarning\s*#") {
+        throw "TI armcl emitted compiler warnings for CTM_ENABLE_UART_LOG=$uartMode."
+    }
+}
+
 Write-Host "ALL CHECKS PASSED."

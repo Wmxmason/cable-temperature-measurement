@@ -1,26 +1,38 @@
 #include <stddef.h>
 #include <stdint.h>
+#include <unistd.h>
+
+#include "ntc.h"
+
+#ifndef CTM_ENABLE_UART_LOG
+#define CTM_ENABLE_UART_LOG        1
+#endif
+
+#if (CTM_ENABLE_UART_LOG != 0)
 #include <stdio.h>
 #include <string.h>
-#include <unistd.h>
 
 #include <ti/drivers/UART.h>
 
 #include "Board.h"
-#include "ntc.h"
 
 #define TEMPERATURE_OUTPUT_SIZE    144U
+#endif
+
 #define TEMPERATURE_PERIOD_S       1U
 
+#if (CTM_ENABLE_UART_LOG != 0)
 static bool temperature_send(UART_Handle uart, const char *text)
 {
     size_t length = strlen(text);
 
     return UART_write(uart, text, length) == (int_fast32_t)length;
 }
+#endif
 
 void *temperature_task(void *arg)
 {
+#if (CTM_ENABLE_UART_LOG != 0)
     UART_Handle uart;
     UART_Params params;
     ntc_status_t status;
@@ -93,4 +105,20 @@ void *temperature_task(void *arg)
 
         sleep(TEMPERATURE_PERIOD_S);
     }
+#else
+    int32_t temperature;
+
+    (void)arg;
+    /* 关闭日志时不初始化 UART，便于低功耗 Standby 电流实测。 */
+    if (!ntc_init())
+    {
+        return NULL;
+    }
+
+    while (1)
+    {
+        (void)ntc_read(&temperature);
+        sleep(TEMPERATURE_PERIOD_S);
+    }
+#endif
 }
