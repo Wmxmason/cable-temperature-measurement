@@ -333,6 +333,223 @@ static void test_record_advance_age(void)
     check(rec.age4 == PROTO_AGE4_MAX, "UINT32_MAX from 1 clamps age4 to 15");
 }
 
+static void test_s_data_codec(void)
+{
+    proto_s_data_t src;
+    proto_s_data_t dst;
+    proto_s_data_t sentinel;
+    uint8_t wire[PROTO_S_DATA_LEN];
+    uint8_t corrupted[PROTO_S_DATA_LEN];
+    uint8_t slot;
+    uint8_t retry;
+    size_t byte_idx;
+    uint8_t bit_idx;
+    size_t encoded_len;
+
+    memset(&sentinel, 0x5A, sizeof(sentinel));
+    memset(&src, 0, sizeof(src));
+    src.record.area_id = 0x1002U;
+    src.record.sensor_id = 0x2005U;
+    src.record.temp_centi_c = -1525;
+    src.record.hum_centi_pct = 6234U;
+    src.record.seq12 = PROTO_SEQ12_MAX;
+    src.record.age4 = 14U;
+
+    for (slot = 0U; slot < PROTO_MAX_SENSORS_PER_AREA; slot++)
+    {
+        for (retry = 0U; retry < 2U; retry++)
+        {
+            src.slot_id = slot;
+            src.is_l2_retry = (retry != 0U);
+            encoded_len = proto_encode_s_data(&src, wire, sizeof(wire));
+            check(encoded_len == PROTO_S_DATA_LEN, "encode S_DATA len 13");
+
+            memset(&dst, 0, sizeof(dst));
+            check(proto_decode_s_data(wire, encoded_len, &dst),
+                  "decode S_DATA valid");
+            check(dst.slot_id == src.slot_id, "S_DATA slot_id roundtrip");
+            check(dst.is_l2_retry == src.is_l2_retry,
+                  "S_DATA is_l2_retry roundtrip");
+            check(dst.record.area_id == src.record.area_id,
+                  "S_DATA area_id roundtrip");
+            check(dst.record.sensor_id == src.record.sensor_id,
+                  "S_DATA sensor_id roundtrip");
+            check(dst.record.temp_centi_c == -1525,
+                  "S_DATA negative temp roundtrip");
+            check(dst.record.hum_centi_pct == src.record.hum_centi_pct,
+                  "S_DATA hum roundtrip");
+            check(dst.record.seq12 == PROTO_SEQ12_MAX,
+                  "S_DATA seq12 roundtrip");
+            check(dst.record.age4 == 14U, "S_DATA age4 roundtrip");
+        }
+    }
+
+    /* 校验 [1..12] 每个字节的每一比特翻转均被 CRC-16 拦截且不改写输出。 */
+    src.slot_id = 3U;
+    src.is_l2_retry = true;
+    encoded_len = proto_encode_s_data(&src, wire, sizeof(wire));
+    check(encoded_len == PROTO_S_DATA_LEN, "encode S_DATA for flip test");
+
+    for (byte_idx = 1U; byte_idx < PROTO_S_DATA_LEN; byte_idx++)
+    {
+        for (bit_idx = 0U; bit_idx < 8U; bit_idx++)
+        {
+            memcpy(corrupted, wire, PROTO_S_DATA_LEN);
+            corrupted[byte_idx] ^= (uint8_t)(1U << bit_idx);
+            dst = sentinel;
+            check(!proto_decode_s_data(corrupted, PROTO_S_DATA_LEN, &dst),
+                  "S_DATA rejects single-bit flip in [1..12]");
+            check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+                  "S_DATA sentinel unchanged on CRC error");
+        }
+    }
+
+    /* 错误帧类型与非法 slot_id（9..15）必须被拒绝。 */
+    memcpy(corrupted, wire, PROTO_S_DATA_LEN);
+    corrupted[0] = (uint8_t)((PROTO_FRAME_S_ACK << PROTO_FRAME_TYPE_SHIFT) |
+                             (3U << PROTO_SLOT_ID_SHIFT));
+    dst = sentinel;
+    check(!proto_decode_s_data(corrupted, PROTO_S_DATA_LEN, &dst),
+          "S_DATA rejects wrong frame type");
+    check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+          "S_DATA sentinel unchanged on wrong type");
+
+    for (slot = PROTO_MAX_SENSORS_PER_AREA; slot < 16U; slot++)
+    {
+        memcpy(corrupted, wire, PROTO_S_DATA_LEN);
+        corrupted[0] = (uint8_t)((PROTO_FRAME_S_DATA << PROTO_FRAME_TYPE_SHIFT) |
+                                 (slot << PROTO_SLOT_ID_SHIFT));
+        dst = sentinel;
+        check(!proto_decode_s_data(corrupted, PROTO_S_DATA_LEN, &dst),
+              "S_DATA decode rejects slot_id 9..15");
+        check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+              "S_DATA sentinel unchanged on invalid slot");
+    }
+
+    /* 边界与非法参数校验。 */
+    check(proto_encode_s_data(NULL, wire, sizeof(wire)) == 0U,
+          "S_DATA encode rejects NULL frame");
+    check(proto_encode_s_data(&src, NULL, sizeof(wire)) == 0U,
+          "S_DATA encode rejects NULL buf");
+    check(proto_encode_s_data(&src, wire, PROTO_S_DATA_LEN - 1U) == 0U,
+          "S_DATA encode rejects short buffer");
+    src.slot_id = PROTO_MAX_SENSORS_PER_AREA;
+    check(proto_encode_s_data(&src, wire, sizeof(wire)) == 0U,
+          "S_DATA encode rejects slot_id=9");
+    src.slot_id = 0U;
+    src.record.seq12 = PROTO_SEQ12_MAX + 1U;
+    check(proto_encode_s_data(&src, wire, sizeof(wire)) == 0U,
+          "S_DATA encode rejects seq12=4096");
+
+    dst = sentinel;
+    check(!proto_decode_s_data(NULL, PROTO_S_DATA_LEN, &dst),
+          "S_DATA decode rejects NULL buf");
+    check(!proto_decode_s_data(wire, PROTO_S_DATA_LEN, NULL),
+          "S_DATA decode rejects NULL frame");
+    check(!proto_decode_s_data(wire, PROTO_S_DATA_LEN - 1U, &dst),
+          "S_DATA decode rejects len=12");
+    check(!proto_decode_s_data(wire, PROTO_S_DATA_LEN + 1U, &dst),
+          "S_DATA decode rejects len=14");
+    check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+          "S_DATA sentinel unchanged on bad args");
+}
+
+static void test_s_ack_codec(void)
+{
+    static const int16_t err_cases[] = { -1200, INT16_MIN, 0, INT16_MAX };
+    proto_s_ack_t src;
+    proto_s_ack_t dst;
+    proto_s_ack_t sentinel;
+    uint8_t wire[PROTO_S_ACK_LEN];
+    uint8_t bad[PROTO_S_ACK_LEN];
+    uint8_t slot;
+    uint8_t rejoin;
+    size_t i;
+
+    memset(&sentinel, 0xA5, sizeof(sentinel));
+
+    for (slot = 0U; slot < PROTO_MAX_SENSORS_PER_AREA; slot++)
+    {
+        for (rejoin = 0U; rejoin < 2U; rejoin++)
+        {
+            for (i = 0U; i < sizeof(err_cases) / sizeof(err_cases[0]); i++)
+            {
+                src.slot_id = slot;
+                src.rejoin_req = (rejoin != 0U);
+                src.echo_seq_low = (uint8_t)(0x30U + slot);
+                src.assigned_subslot = (uint8_t)(3U * slot);
+                src.phase_err_ticks = err_cases[i];
+
+                check(proto_encode_s_ack(&src, wire, sizeof(wire)) ==
+                      PROTO_S_ACK_LEN, "encode S_ACK len 5");
+                memset(&dst, 0, sizeof(dst));
+                check(proto_decode_s_ack(wire, sizeof(wire), &dst),
+                      "decode S_ACK valid");
+                check(dst.slot_id == src.slot_id, "S_ACK slot_id roundtrip");
+                check(dst.rejoin_req == src.rejoin_req,
+                      "S_ACK rejoin_req roundtrip");
+                check(dst.echo_seq_low == src.echo_seq_low,
+                      "S_ACK echo_seq_low roundtrip");
+                check(dst.assigned_subslot == src.assigned_subslot,
+                      "S_ACK assigned_subslot roundtrip");
+                check(dst.phase_err_ticks == err_cases[i],
+                      "S_ACK phase_err_ticks roundtrip");
+            }
+        }
+    }
+
+    src.slot_id = 2U;
+    src.rejoin_req = true;
+    src.echo_seq_low = 0xFEU;
+    src.assigned_subslot = 7U;
+    src.phase_err_ticks = -1200;
+    check(proto_encode_s_ack(&src, wire, sizeof(wire)) == PROTO_S_ACK_LEN,
+          "encode S_ACK negative phase error");
+
+    memcpy(bad, wire, PROTO_S_ACK_LEN);
+    bad[0] = (uint8_t)((PROTO_FRAME_S_DATA << PROTO_FRAME_TYPE_SHIFT) |
+                       (2U << PROTO_SLOT_ID_SHIFT));
+    dst = sentinel;
+    check(!proto_decode_s_ack(bad, sizeof(bad), &dst),
+          "S_ACK rejects wrong frame type");
+    check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+          "S_ACK sentinel unchanged on wrong type");
+
+    for (slot = PROTO_MAX_SENSORS_PER_AREA; slot < 16U; slot++)
+    {
+        memcpy(bad, wire, PROTO_S_ACK_LEN);
+        bad[0] = (uint8_t)((PROTO_FRAME_S_ACK << PROTO_FRAME_TYPE_SHIFT) |
+                           (slot << PROTO_SLOT_ID_SHIFT));
+        dst = sentinel;
+        check(!proto_decode_s_ack(bad, sizeof(bad), &dst),
+              "S_ACK decode rejects slot_id 9..15");
+        check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+              "S_ACK sentinel unchanged on invalid slot");
+    }
+
+    check(proto_encode_s_ack(NULL, wire, sizeof(wire)) == 0U,
+          "S_ACK encode rejects NULL frame");
+    check(proto_encode_s_ack(&src, NULL, sizeof(wire)) == 0U,
+          "S_ACK encode rejects NULL buf");
+    check(proto_encode_s_ack(&src, wire, PROTO_S_ACK_LEN - 1U) == 0U,
+          "S_ACK encode rejects short buf");
+    src.slot_id = PROTO_MAX_SENSORS_PER_AREA;
+    check(proto_encode_s_ack(&src, wire, sizeof(wire)) == 0U,
+          "S_ACK encode rejects slot_id=9");
+
+    dst = sentinel;
+    check(!proto_decode_s_ack(NULL, PROTO_S_ACK_LEN, &dst),
+          "S_ACK decode rejects NULL buf");
+    check(!proto_decode_s_ack(wire, PROTO_S_ACK_LEN, NULL),
+          "S_ACK decode rejects NULL frame");
+    check(!proto_decode_s_ack(wire, PROTO_S_ACK_LEN - 1U, &dst),
+          "S_ACK decode rejects len=4");
+    check(!proto_decode_s_ack(wire, PROTO_S_ACK_LEN + 1U, &dst),
+          "S_ACK decode rejects len=6");
+    check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+          "S_ACK sentinel unchanged on bad args");
+}
+
 int main(void)
 {
     test_crc16_ccitt();
@@ -343,6 +560,8 @@ int main(void)
     test_seq12_age4();
     test_record_codec();
     test_record_advance_age();
+    test_s_data_codec();
+    test_s_ack_codec();
 
     printf("proto_v3_test: PASS\n");
     return EXIT_SUCCESS;

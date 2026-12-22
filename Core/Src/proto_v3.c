@@ -254,3 +254,137 @@ bool proto_record_advance_age(proto_record_t *rec, uint32_t delta_sec)
     rec->age4 = (uint8_t)(rec->age4 + (uint8_t)added_steps);
     return true;
 }
+
+size_t proto_encode_s_data(const proto_s_data_t *frame,
+                           uint8_t *buf,
+                           size_t max_len)
+{
+    uint16_t crc;
+    uint8_t ctrl;
+
+    if ((frame == NULL) || (buf == NULL) || (max_len < PROTO_S_DATA_LEN))
+    {
+        return 0U;
+    }
+
+    if (frame->slot_id >= PROTO_MAX_SENSORS_PER_AREA)
+    {
+        return 0U;
+    }
+
+    if (!proto_record_encode(&frame->record, &buf[1]))
+    {
+        return 0U;
+    }
+
+    ctrl = (uint8_t)(((uint8_t)PROTO_FRAME_S_DATA << PROTO_FRAME_TYPE_SHIFT) |
+                     ((frame->slot_id & PROTO_SLOT_ID_MASK) <<
+                      PROTO_SLOT_ID_SHIFT) |
+                     (frame->is_l2_retry ? PROTO_FLAG_BIT0_MASK : 0U));
+    buf[0] = ctrl;
+    crc = proto_crc16_ccitt(&buf[1], PROTO_RECORD_SIZE);
+    proto_put_u16_le(&buf[11], crc);
+    return PROTO_S_DATA_LEN;
+}
+
+bool proto_decode_s_data(const uint8_t *buf,
+                         size_t len,
+                         proto_s_data_t *frame)
+{
+    proto_frame_type_t ftype;
+    uint8_t slot_id;
+    uint16_t calc_crc;
+    uint16_t wire_crc;
+    proto_record_t tmp_rec;
+
+    if ((buf == NULL) || (frame == NULL) || (len != PROTO_S_DATA_LEN))
+    {
+        return false;
+    }
+
+    if (!proto_peek_frame_type(buf, len, &ftype) ||
+        (ftype != PROTO_FRAME_S_DATA))
+    {
+        return false;
+    }
+
+    slot_id = (uint8_t)((buf[0] >> PROTO_SLOT_ID_SHIFT) & PROTO_SLOT_ID_MASK);
+    if (slot_id >= PROTO_MAX_SENSORS_PER_AREA)
+    {
+        return false;
+    }
+
+    calc_crc = proto_crc16_ccitt(&buf[1], PROTO_RECORD_SIZE);
+    wire_crc = proto_get_u16_le(&buf[11]);
+    if (calc_crc != wire_crc)
+    {
+        return false;
+    }
+
+    if (!proto_record_decode(&buf[1], &tmp_rec))
+    {
+        return false;
+    }
+
+    frame->slot_id = slot_id;
+    frame->is_l2_retry = ((buf[0] & PROTO_FLAG_BIT0_MASK) != 0U);
+    frame->record = tmp_rec;
+    return true;
+}
+
+size_t proto_encode_s_ack(const proto_s_ack_t *frame,
+                          uint8_t *buf,
+                          size_t max_len)
+{
+    uint8_t ctrl;
+
+    if ((frame == NULL) || (buf == NULL) || (max_len < PROTO_S_ACK_LEN))
+    {
+        return 0U;
+    }
+
+    if (frame->slot_id >= PROTO_MAX_SENSORS_PER_AREA)
+    {
+        return 0U;
+    }
+
+    ctrl = (uint8_t)(((uint8_t)PROTO_FRAME_S_ACK << PROTO_FRAME_TYPE_SHIFT) |
+                     ((frame->slot_id & PROTO_SLOT_ID_MASK) <<
+                      PROTO_SLOT_ID_SHIFT) |
+                     (frame->rejoin_req ? PROTO_FLAG_BIT0_MASK : 0U));
+    buf[0] = ctrl;
+    buf[1] = frame->echo_seq_low;
+    buf[2] = frame->assigned_subslot;
+    proto_put_i16_le(&buf[3], frame->phase_err_ticks);
+    return PROTO_S_ACK_LEN;
+}
+
+bool proto_decode_s_ack(const uint8_t *buf, size_t len, proto_s_ack_t *frame)
+{
+    proto_frame_type_t ftype;
+    uint8_t slot_id;
+
+    if ((buf == NULL) || (frame == NULL) || (len != PROTO_S_ACK_LEN))
+    {
+        return false;
+    }
+
+    if (!proto_peek_frame_type(buf, len, &ftype) ||
+        (ftype != PROTO_FRAME_S_ACK))
+    {
+        return false;
+    }
+
+    slot_id = (uint8_t)((buf[0] >> PROTO_SLOT_ID_SHIFT) & PROTO_SLOT_ID_MASK);
+    if (slot_id >= PROTO_MAX_SENSORS_PER_AREA)
+    {
+        return false;
+    }
+
+    frame->slot_id = slot_id;
+    frame->rejoin_req = ((buf[0] & PROTO_FLAG_BIT0_MASK) != 0U);
+    frame->echo_seq_low = buf[1];
+    frame->assigned_subslot = buf[2];
+    frame->phase_err_ticks = proto_get_i16_le(&buf[3]);
+    return true;
+}

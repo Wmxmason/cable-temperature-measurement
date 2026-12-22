@@ -26,6 +26,11 @@
 #define PROTO_SEQ12_MAX             4095U                                      /* seq12 最大序号（0..4095） */
 #define PROTO_SEQ12_MASK            0x0FFFU                                    /* seq12 12 位掩码 */
 #define PROTO_AGE4_MASK             0x0FU                                      /* age4 4 位掩码 */
+#define PROTO_S_DATA_LEN            13U                                        /* S_DATA 载荷长度（字节） */
+#define PROTO_S_ACK_LEN             5U                                         /* S_ACK 载荷长度（字节） */
+#define PROTO_SLOT_ID_SHIFT         1U                                         /* FrameCtrl 槽位号左移位 */
+#define PROTO_SLOT_ID_MASK          0x0FU                                      /* FrameCtrl 槽位号 4 位掩码 */
+#define PROTO_FLAG_BIT0_MASK        0x01U                                      /* FrameCtrl bit0 标志掩码 */
 
 /**
  * @brief V3.0 帧类型枚举（对应 FrameCtrl 字节 bit[7:5]）。
@@ -182,5 +187,76 @@ bool proto_record_decode(const uint8_t in[PROTO_RECORD_SIZE],
  * @return 未过期返回 true，参数为空或已过期返回 false。
  */
 bool proto_record_advance_age(proto_record_t *rec, uint32_t delta_sec);
+
+/**
+ * @brief 区内传感器数据上报帧 S_DATA（13 字节 RF 载荷）。
+ */
+typedef struct
+{
+    uint8_t slot_id;                                                           /* 区内槽位号（0..8） */
+    bool is_l2_retry;                                                          /* 0=L1 首次上报，1=L2 重传 */
+    proto_record_t record;                                                     /* 10 B 标准记录 */
+} proto_s_data_t;
+
+/**
+ * @brief 区内中继确认帧 S_ACK（5 字节 RF 载荷）。
+ */
+typedef struct
+{
+    uint8_t slot_id;                                                           /* 区内槽位号（0..8） */
+    bool rejoin_req;                                                           /* bit0 标志：1=要求传感器重入网 */
+    uint8_t echo_seq_low;                                                      /* 回显 Seq12 低 8 位 */
+    uint8_t assigned_subslot;                                                  /* 分配子槽/SF_nom 提示 */
+    int16_t phase_err_ticks;                                                   /* 相位误差（0.25 us/LSB） */
+} proto_s_ack_t;
+
+/**
+ * @brief 编码区内传感器上报帧 S_DATA（13 字节）。
+ * @note 布局：[0] FrameCtrl(type=0, slot_id[4:1], is_l2_retry[0]),
+ *             [1..10] 10 B 标准记录,
+ *             [11..12] IntraCRC-16/CCITT-FALSE（覆盖 [1..10]，小端序）。
+ * @param frame   待编码帧指针（slot_id < 9）。
+ * @param buf     目标缓冲区。
+ * @param max_len 目标缓冲区容量（至少 PROTO_S_DATA_LEN）。
+ * @return 成功返回 PROTO_S_DATA_LEN（13），失败返回 0。
+ */
+size_t proto_encode_s_data(const proto_s_data_t *frame,
+                           uint8_t *buf,
+                           size_t max_len);
+
+/**
+ * @brief 解码并校验区内传感器上报帧 S_DATA（13 字节）。
+ * @note 校验帧长度、帧类型、slot_id 范围及 [1..10] 的 IntraCRC-16。
+ * @param buf   源缓冲区。
+ * @param len   源数据长度（必须等于 PROTO_S_DATA_LEN）。
+ * @param frame 输出帧指针；校验失败时不被修改。
+ * @return 校验通过且解码成功返回 true，否则返回 false。
+ */
+bool proto_decode_s_data(const uint8_t *buf,
+                         size_t len,
+                         proto_s_data_t *frame);
+
+/**
+ * @brief 编码区内中继确认帧 S_ACK（5 字节）。
+ * @note 布局：[0] FrameCtrl(type=1, slot_id[4:1], rejoin_req[0]),
+ *             [1] echo_seq_low, [2] assigned_subslot,
+ *             [3..4] phase_err_ticks（i16 小端序）。
+ * @param frame   待编码帧指针（slot_id < 9）。
+ * @param buf     目标缓冲区。
+ * @param max_len 目标缓冲区容量（至少 PROTO_S_ACK_LEN）。
+ * @return 成功返回 PROTO_S_ACK_LEN（5），失败返回 0。
+ */
+size_t proto_encode_s_ack(const proto_s_ack_t *frame,
+                          uint8_t *buf,
+                          size_t max_len);
+
+/**
+ * @brief 解码并校验区内中继确认帧 S_ACK（5 字节）。
+ * @param buf   源缓冲区。
+ * @param len   源数据长度（必须等于 PROTO_S_ACK_LEN）。
+ * @param frame 输出帧指针；校验失败时不被修改。
+ * @return 校验通过且解码成功返回 true，否则返回 false。
+ */
+bool proto_decode_s_ack(const uint8_t *buf, size_t len, proto_s_ack_t *frame);
 
 #endif                                                                         /* PROTO_V3_H */
