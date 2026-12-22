@@ -95,7 +95,8 @@ static void test_init_and_restore_validation(void)
           out_binding.local_ch == binding.local_ch &&
           out_binding.valid,
           "restored binding fields match");
-    check(fsm.nominal_l1_sf_anchor_tick == 10000U,
+    check(fsm.nominal_l1_sf_anchor_tick ==
+          (uint32_t)(10000U - SENSOR_L1_TX_OFFSET_TICKS),
           "restore sets anchor tick");
     check(fsm.next_wake_tick == 10000U,
           "restore sets next_wake_tick");
@@ -411,6 +412,462 @@ static void test_scenario2c_join_reject_and_timeout(void)
           "s2c 3x timeout falls back to CHARGE_WAIT");
 }
 
+static void restore_helper(sensor_fsm_t *fsm,
+                           uint16_t sensor_id,
+                           uint16_t area_id,
+                           uint8_t slot_id,
+                           uint32_t first_wake_tick)
+{
+    sensor_fsm_config_t cfg;
+    sensor_binding_t binding;
+
+    sensor_fsm_config_init(&cfg, sensor_id);
+    check(sensor_fsm_init(fsm, &cfg, first_wake_tick), "helper init");
+
+    (void)memset(&binding, 0, sizeof(binding));
+    binding.area_id = area_id;
+    binding.slot_id = slot_id;
+    binding.sf_nom = proto_local_sf_nom(area_id, slot_id);
+    binding.local_ch = proto_local_channel(area_id);
+    binding.valid = true;
+
+    check(sensor_fsm_restore_binding(fsm, &binding, first_wake_tick),
+          "helper restore");
+}
+
+static int64_t abs_i64(int64_t v)
+{
+    return (v < 0) ? -v : v;
+}
+
+static void test_scenario3_steady_pi_drift_and_jumps(void)
+{
+    sensor_fsm_t fsm;
+    sensor_fsm_action_t act;
+    proto_s_data_t sdata;
+    proto_s_ack_t ack;
+    uint8_t tx_buf[PROTO_S_DATA_LEN];
+    uint32_t sensor_now = 1000000U;
+    uint32_t prev_sensor_wake;
+    int64_t relay_now = 0;
+    int64_t relay_expected = 0;
+    int64_t raw_err = 0;
+    int64_t drift_per_cycle = 6000;                                            /* +50 ppm over 30 s */
+    uint32_t round_idx;
+    uint32_t saved_wake;
+    uint32_t saved_anchor;
+    uint16_t saved_seq;
+    int32_t saved_drift;
+
+    restore_helper(&fsm, 0x4101U, 1U, 2U, sensor_now);
+
+    /* 参数校验与无缓存编码防护。 */
+    check(!sensor_fsm_set_measurement(NULL, 2500, 5000U),
+          "s3 set_measurement rejects NULL");
+    check(sensor_fsm_build_s_data(&fsm, tx_buf, PROTO_S_DATA_LEN) == 0U,
+          "s3 build_s_data rejects empty cache");
+    check(sensor_fsm_build_s_data(NULL, tx_buf, PROTO_S_DATA_LEN) == 0U,
+          "s3 build_s_data rejects NULL fsm");
+    check(sensor_fsm_build_s_data(&fsm, NULL, PROTO_S_DATA_LEN) == 0U,
+          "s3 build_s_data rejects NULL buf");
+    check(sensor_fsm_build_s_data(&fsm, tx_buf, PROTO_S_DATA_LEN - 1U) == 0U,
+          "s3 build_s_data rejects short buf");
+    check(!sensor_fsm_on_s_ack(NULL, &ack, sensor_now),
+          "s3 on_s_ack rejects NULL fsm");
+    check(!sensor_fsm_on_s_ack(&fsm, NULL, sensor_now),
+          "s3 on_s_ack rejects NULL ack");
+    sensor_fsm_on_tx_timeout(NULL, sensor_now);
+
+    /* 首轮同步基线，确认不嗅探 L0 并正确编码 S_DATA。 */
+    prev_sensor_wake = sensor_now;
+    check(sensor_fsm_step(&fsm, sensor_now, 3600000U, &act), "s3 step 0");
+    check(act.type == SENSOR_ACT_SAMPLE_AND_TX_DATA, "s3 steady TX action");
+    check(act.type != SENSOR_ACT_SNIFF_BCN, "s3 never sniffs L0");
+    check(act.need_sample, "s3 L1 requests new sample");
+    check(act.channel == proto_local_channel(1U), "s3 uses local_ch");
+    check(act.rx_window_ms == SENSOR_L2_RX_WINDOW_MS, "s3 rx window 12 ms");
+
+    check(sensor_fsm_set_measurement(&fsm, 2345, 5120U), "s3 set sample");
+    check(sensor_fsm_build_s_data(&fsm, tx_buf, PROTO_S_DATA_LEN) ==
+          PROTO_S_DATA_LEN,
+          "s3 build_s_data length");
+    check(proto_decode_s_data(tx_buf, PROTO_S_DATA_LEN, &sdata),
+          "s3 decode S_DATA");
+    check(!sdata.is_l2_retry && sdata.slot_id == 2U &&
+          sdata.record.temp_centi_c == 2345 &&
+          sdata.record.hum_centi_pct == 5120U &&
+          sdata.record.seq12 == 0U && sdata.record.age4 == 0U,
+          "s3 S_DATA payload matches");
+
+    /* 错槽位号与错 echo_seq_low 的 S_ACK 必须被拒绝且不改状态。 */
+    saved_wake = fsm.next_wake_tick;
+    saved_anchor = fsm.nominal_l1_sf_anchor_tick;
+    saved_seq = fsm.seq12;
+    saved_drift = fsm.drift_ticks_per_cycle;
+
+    (void)memset(&ack, 0, sizeof(ack));
+    ack.slot_id = 3U;
+    ack.echo_seq_low = (uint8_t)(saved_seq & 0xFFU);
+    ack.phase_err_ticks = 500;
+    check(!sensor_fsm_on_s_ack(&fsm, &ack, sensor_now + 4000U),
+          "s3 rejects wrong slot_id");
+    check(fsm.next_wake_tick == saved_wake &&
+          fsm.nominal_l1_sf_anchor_tick == saved_anchor &&
+          fsm.seq12 == saved_seq &&
+          fsm.drift_ticks_per_cycle == saved_drift,
+          "s3 wrong slot_id leaves state intact");
+
+    ack.slot_id = 2U;
+    ack.echo_seq_low = (uint8_t)((saved_seq + 1U) & 0xFFU);
+    check(!sensor_fsm_on_s_ack(&fsm, &ack, sensor_now + 4000U),
+          "s3 rejects wrong echo_seq_low");
+    check(fsm.next_wake_tick == saved_wake &&
+          fsm.nominal_l1_sf_anchor_tick == saved_anchor &&
+          fsm.seq12 == saved_seq &&
+          fsm.drift_ticks_per_cycle == saved_drift,
+          "s3 wrong echo_seq_low leaves state intact");
+
+    /* 第 0 轮正常 ACK。 */
+    ack.slot_id = 2U;
+    ack.echo_seq_low = (uint8_t)(fsm.seq12 & 0xFFU);
+    ack.phase_err_ticks = 0;
+    check(sensor_fsm_on_s_ack(&fsm, &ack, sensor_now + 4000U),
+          "s3 round 0 ACK");
+
+    /* 连续 10 轮 +50 ppm 晶振频偏下闭环收敛。 */
+    for (round_idx = 0U; round_idx < 10U; round_idx++)
+    {
+        uint32_t delta_s;
+
+        sensor_now = fsm.next_wake_tick;
+        delta_s = TIME_ELAPSED(sensor_now, prev_sensor_wake);
+        prev_sensor_wake = sensor_now;
+
+        relay_now += (int64_t)delta_s + drift_per_cycle;
+        relay_expected += (int64_t)SENSOR_CYCLE_TICKS;
+        raw_err = relay_now - relay_expected;
+
+        check(sensor_fsm_step(&fsm, sensor_now, 3600000U, &act),
+              "s3 drift step");
+        check(act.type == SENSOR_ACT_SAMPLE_AND_TX_DATA,
+              "s3 drift never sniffs L0");
+        ack.echo_seq_low = (uint8_t)(fsm.seq12 & 0xFFU);
+        ack.phase_err_ticks = proto_clamp_phase_err_ticks((int32_t)raw_err);
+        check(sensor_fsm_on_s_ack(&fsm, &ack, sensor_now + 4000U),
+              "s3 drift ACK");
+    }
+    check(abs_i64(raw_err) <= 1200, "s3 steady 50 ppm converged <= 0.30 ms");
+
+    /* 注入 +10 ms (+40000 ticks) 阶跃跳变，验证 6 轮内收敛。 */
+    relay_now += 40000;
+    for (round_idx = 0U; round_idx < 6U; round_idx++)
+    {
+        uint32_t delta_s;
+        int16_t clamped_err;
+
+        sensor_now = fsm.next_wake_tick;
+        delta_s = TIME_ELAPSED(sensor_now, prev_sensor_wake);
+        prev_sensor_wake = sensor_now;
+
+        relay_now += (int64_t)delta_s + drift_per_cycle;
+        relay_expected += (int64_t)SENSOR_CYCLE_TICKS;
+        raw_err = relay_now - relay_expected;
+        clamped_err = proto_clamp_phase_err_ticks((int32_t)raw_err);
+        if (round_idx == 0U)
+        {
+            check(clamped_err == INT16_MAX,
+                  "s3 +10 ms jump saturates S_ACK to +32767");
+        }
+
+        check(sensor_fsm_step(&fsm, sensor_now, 3600000U, &act),
+              "s3 +jump step");
+        check(act.type == SENSOR_ACT_SAMPLE_AND_TX_DATA,
+              "s3 +jump never sniffs L0");
+        ack.echo_seq_low = (uint8_t)(fsm.seq12 & 0xFFU);
+        ack.phase_err_ticks = clamped_err;
+        check(sensor_fsm_on_s_ack(&fsm, &ack, sensor_now + 4000U),
+              "s3 +jump ACK");
+    }
+    check(abs_i64(raw_err) <= 1200,
+          "s3 +10 ms jump converged <= 0.30 ms within 6 rounds");
+
+    /* 注入 -10 ms (-40000 ticks) 阶跃跳变，验证 6 轮内收敛。 */
+    relay_now -= 40000;
+    for (round_idx = 0U; round_idx < 6U; round_idx++)
+    {
+        uint32_t delta_s;
+        int16_t clamped_err;
+
+        sensor_now = fsm.next_wake_tick;
+        delta_s = TIME_ELAPSED(sensor_now, prev_sensor_wake);
+        prev_sensor_wake = sensor_now;
+
+        relay_now += (int64_t)delta_s + drift_per_cycle;
+        relay_expected += (int64_t)SENSOR_CYCLE_TICKS;
+        raw_err = relay_now - relay_expected;
+        clamped_err = proto_clamp_phase_err_ticks((int32_t)raw_err);
+        if (round_idx == 0U)
+        {
+            check(clamped_err == INT16_MIN,
+                  "s3 -10 ms jump saturates S_ACK to -32768");
+        }
+
+        check(sensor_fsm_step(&fsm, sensor_now, 3600000U, &act),
+              "s3 -jump step");
+        check(act.type == SENSOR_ACT_SAMPLE_AND_TX_DATA,
+              "s3 -jump never sniffs L0");
+        ack.echo_seq_low = (uint8_t)(fsm.seq12 & 0xFFU);
+        ack.phase_err_ticks = clamped_err;
+        check(sensor_fsm_on_s_ack(&fsm, &ack, sensor_now + 4000U),
+              "s3 -jump ACK");
+    }
+    check(abs_i64(raw_err) <= 1200,
+          "s3 -10 ms jump converged <= 0.30 ms within 6 rounds");
+
+    /* S_ACK 置位 rejoin_req 应清绑定并转入 CHARGE_WAIT。 */
+    sensor_now = fsm.next_wake_tick;
+    check(sensor_fsm_step(&fsm, sensor_now, 3600000U, &act),
+          "s3 rejoin trigger step");
+    ack.echo_seq_low = (uint8_t)(fsm.seq12 & 0xFFU);
+    ack.rejoin_req = true;
+    ack.phase_err_ticks = 0;
+    check(sensor_fsm_on_s_ack(&fsm, &ack, sensor_now + 4000U),
+          "s3 rejoin ACK accepted");
+    check(!fsm.binding.valid, "s3 rejoin clears binding");
+    check(sensor_fsm_get_state(&fsm) == SENSOR_FSM_CHARGE_WAIT,
+          "s3 rejoin enters CHARGE_WAIT");
+    check(fsm.next_wake_tick ==
+          sensor_now + 4000U + SENSOR_RECHARGE_SLEEP_TICKS,
+          "s3 rejoin schedules recharge sleep");
+}
+
+static void test_scenario4_l2_retry_preserves_seq_and_sample(void)
+{
+    sensor_fsm_t fsm;
+    sensor_fsm_action_t act;
+    proto_s_data_t sdata;
+    proto_s_ack_t ack;
+    uint8_t l1_buf[PROTO_S_DATA_LEN];
+    uint32_t l1_wake = 2000000U;
+    uint32_t orig_anchor;
+    uint32_t l2_1_wake;
+    uint32_t l2_2_wake;
+
+    restore_helper(&fsm, 0x4202U, 1U, 2U, l1_wake);
+    fsm.seq12 = 10U;
+    orig_anchor = fsm.nominal_l1_sf_anchor_tick;
+
+    /* L1 首次发送并缓存负温 -15.25 C。 */
+    check(sensor_fsm_step(&fsm, l1_wake, 3500000U, &act), "s4 L1 step");
+    check(act.type == SENSOR_ACT_SAMPLE_AND_TX_DATA, "s4 L1 TX action");
+    check(act.need_sample, "s4 L1 requests sample");
+    check(sensor_fsm_set_measurement(&fsm, -1525, 4560U), "s4 cache sample");
+    check(sensor_fsm_build_s_data(&fsm, l1_buf, PROTO_S_DATA_LEN) ==
+          PROTO_S_DATA_LEN,
+          "s4 build L1 S_DATA");
+    check(proto_decode_s_data(l1_buf, PROTO_S_DATA_LEN, &sdata),
+          "s4 decode L1 S_DATA");
+    check(!sdata.is_l2_retry && sdata.record.seq12 == 10U &&
+          sdata.record.temp_centi_c == -1525,
+          "s4 L1 frame exact");
+
+    /* L1 超时 -> +1 超帧 L2 重传 #1。 */
+    sensor_fsm_on_tx_timeout(&fsm, l1_wake);
+    check(sensor_fsm_get_state(&fsm) == SENSOR_FSM_RETRY_L2,
+          "s4 enters RETRY_L2 after L1 timeout");
+    check(fsm.l2_retry_attempt == 1U, "s4 l2_retry_attempt == 1");
+    l2_1_wake = orig_anchor + SENSOR_SUPERFRAME_TICKS +
+                SENSOR_L2_TX_OFFSET_TICKS;
+    check(fsm.next_wake_tick == l2_1_wake, "s4 L2 #1 at +1 sf +69 ms");
+
+    check(sensor_fsm_step(&fsm, l2_1_wake, 3500000U, &act), "s4 L2 #1 step");
+    check(act.type == SENSOR_ACT_SAMPLE_AND_TX_DATA, "s4 L2 #1 TX action");
+    check(!act.need_sample, "s4 L2 #1 must NOT re-sample");
+    check(act.tx_len == PROTO_S_DATA_LEN, "s4 L2 #1 auto-built frame");
+    check(proto_decode_s_data(act.tx_buf, act.tx_len, &sdata),
+          "s4 L2 #1 decode");
+    check(sdata.is_l2_retry && sdata.record.seq12 == 10U &&
+          sdata.record.temp_centi_c == -1525 &&
+          sdata.record.hum_centi_pct == 4560U,
+          "s4 L2 #1 preserves seq12 & cached sample");
+
+    /* L2 #1 超时 -> +2 超帧 L2 重传 #2。 */
+    sensor_fsm_on_tx_timeout(&fsm, l2_1_wake);
+    check(sensor_fsm_get_state(&fsm) == SENSOR_FSM_RETRY_L2,
+          "s4 stays RETRY_L2 after L2 #1 timeout");
+    check(fsm.l2_retry_attempt == 2U, "s4 l2_retry_attempt == 2");
+    l2_2_wake = orig_anchor + (2U * SENSOR_SUPERFRAME_TICKS) +
+                SENSOR_L2_TX_OFFSET_TICKS;
+    check(fsm.next_wake_tick == l2_2_wake, "s4 L2 #2 at +2 sf +69 ms");
+
+    check(sensor_fsm_step(&fsm, l2_2_wake, 3500000U, &act), "s4 L2 #2 step");
+    check(act.type == SENSOR_ACT_SAMPLE_AND_TX_DATA, "s4 L2 #2 TX action");
+    check(!act.need_sample, "s4 L2 #2 must NOT re-sample");
+    check(act.tx_len == PROTO_S_DATA_LEN, "s4 L2 #2 auto-built frame");
+    check(proto_decode_s_data(act.tx_buf, act.tx_len, &sdata),
+          "s4 L2 #2 decode");
+    check(sdata.is_l2_retry && sdata.record.seq12 == 10U &&
+          sdata.record.temp_centi_c == -1525 &&
+          sdata.record.hum_centi_pct == 4560U,
+          "s4 L2 #2 preserves seq12 & cached sample");
+
+    /* L2 #2 收到 S_ACK：下轮 L1 须精确对齐原 SF_nom + 30.00 s。 */
+    (void)memset(&ack, 0, sizeof(ack));
+    ack.slot_id = 2U;
+    ack.echo_seq_low = 10U;
+    ack.phase_err_ticks = 0;
+    check(sensor_fsm_on_s_ack(&fsm, &ack, l2_2_wake + 4000U),
+          "s4 L2 #2 ACK accepted");
+    check(sensor_fsm_get_state(&fsm) == SENSOR_FSM_STEADY_L1,
+          "s4 returns to STEADY_L1");
+    check(fsm.next_wake_tick ==
+          orig_anchor + SENSOR_CYCLE_TICKS + SENSOR_L1_TX_OFFSET_TICKS,
+          "s4 next L1 not shifted by +2 s");
+    check(fsm.seq12 == 11U, "s4 seq12 incremented by 1");
+    check(fsm.missed_rounds == 0U && fsm.l2_retry_attempt == 0U &&
+          !fsm.has_cached_sample,
+          "s4 counters and cache cleared");
+}
+
+static void test_scenario5_three_missed_rounds_reacquire(void)
+{
+    sensor_fsm_t fsm;
+    sensor_fsm_action_t act;
+    proto_s_data_t sdata;
+    uint32_t now = 3000000U;
+    uint8_t round_idx;
+    uint16_t start_seq = 50U;
+
+    restore_helper(&fsm, 0x4303U, 2U, 3U, now);
+    fsm.seq12 = start_seq;
+
+    for (round_idx = 0U; round_idx < SENSOR_MAX_MISSED_ROUNDS; round_idx++)
+    {
+        uint32_t round_anchor = fsm.nominal_l1_sf_anchor_tick;
+        uint16_t expected_seq = (uint16_t)(start_seq + round_idx);
+
+        check(sensor_fsm_step(&fsm, now, 3500000U, &act), "s5 L1 step");
+        check(act.need_sample, "s5 L1 needs sample");
+        check(sensor_fsm_set_measurement(&fsm, 2600, 4000U),
+              "s5 set measurement");
+        sensor_fsm_on_tx_timeout(&fsm, now);
+
+        now = fsm.next_wake_tick;
+        check(sensor_fsm_step(&fsm, now, 3500000U, &act), "s5 L2 #1 step");
+        check(!act.need_sample, "s5 L2 #1 reuses sample");
+        check(proto_decode_s_data(act.tx_buf, act.tx_len, &sdata),
+              "s5 L2 #1 decode");
+        check(sdata.is_l2_retry && sdata.record.seq12 == expected_seq,
+              "s5 L2 #1 keeps seq12");
+        sensor_fsm_on_tx_timeout(&fsm, now);
+
+        now = fsm.next_wake_tick;
+        check(sensor_fsm_step(&fsm, now, 3500000U, &act), "s5 L2 #2 step");
+        check(!act.need_sample, "s5 L2 #2 reuses sample");
+        check(proto_decode_s_data(act.tx_buf, act.tx_len, &sdata),
+              "s5 L2 #2 decode");
+        check(sdata.is_l2_retry && sdata.record.seq12 == expected_seq,
+              "s5 L2 #2 keeps seq12");
+        sensor_fsm_on_tx_timeout(&fsm, now);
+
+        check(fsm.missed_rounds == (uint8_t)(round_idx + 1U),
+              "s5 missed_rounds increments per round");
+        check(fsm.seq12 == (uint16_t)(expected_seq + 1U),
+              "s5 seq12 increments once per round");
+
+        if (round_idx < (SENSOR_MAX_MISSED_ROUNDS - 1U))
+        {
+            check(sensor_fsm_get_state(&fsm) == SENSOR_FSM_STEADY_L1,
+                  "s5 stays STEADY_L1 before 3rd miss");
+            check(fsm.binding.valid, "s5 keeps binding before 3rd miss");
+            check(fsm.next_wake_tick ==
+                  round_anchor + SENSOR_CYCLE_TICKS + SENSOR_L1_TX_OFFSET_TICKS,
+                  "s5 advances to next cycle L1");
+            now = fsm.next_wake_tick;
+        }
+        else
+        {
+            check(!fsm.binding.valid, "s5 drops binding on 3rd miss");
+            check(sensor_fsm_get_state(&fsm) == SENSOR_FSM_CHARGE_WAIT,
+                  "s5 transitions to CHARGE_WAIT on 3rd miss");
+            check(fsm.next_wake_tick == now, "s5 immediate re-acquire wake");
+        }
+    }
+
+    /* 供电 >= 4.5 V 时应自动转入 SCAN_BCN 发起重入网。 */
+    check(sensor_fsm_step(&fsm, now, 4500000U, &act), "s5 re-acquire step");
+    check(sensor_fsm_get_state(&fsm) == SENSOR_FSM_SCAN_BCN,
+          "s5 enters SCAN_BCN");
+    check(act.type == SENSOR_ACT_SNIFF_BCN, "s5 emits SNIFF_BCN");
+}
+
+static void test_scenario6_wrap_seq12_and_brownout(void)
+{
+    sensor_fsm_t fsm;
+    sensor_fsm_action_t act;
+    proto_s_ack_t ack;
+    uint32_t now = 0xFC000000U;
+    uint32_t prev_wake;
+    bool wrapped_rat = false;
+    bool saw_4095 = false;
+    bool saw_0_after_4095 = false;
+    uint32_t cycle;
+
+    restore_helper(&fsm, 0x4404U, 3U, 5U, now);
+    fsm.seq12 = PROTO_SEQ12_MAX - 5U;
+
+    /* 稳态欠压（< 3.2 V）跳过本轮发送但保留绑定与 30 s 节拍。 */
+    prev_wake = now;
+    check(sensor_fsm_step(&fsm, now, SENSOR_STEADY_MIN_UV - 1U, &act),
+          "s6 brown-out step");
+    check(act.type == SENSOR_ACT_SLEEP, "s6 brown-out skips TX");
+    check(fsm.binding.valid, "s6 brown-out keeps binding");
+    check(sensor_fsm_get_state(&fsm) == SENSOR_FSM_STEADY_L1,
+          "s6 brown-out stays STEADY_L1");
+    check(TIME_ELAPSED(act.wake_rat_tick, prev_wake) == SENSOR_CYCLE_TICKS,
+          "s6 brown-out preserves exact 30 s cadence");
+    now = act.wake_rat_tick;
+
+    /* 跨 0xFFFFFFFF -> 0x00000000 连续运行 40 个 30 s 周期。 */
+    (void)memset(&ack, 0, sizeof(ack));
+    ack.slot_id = 5U;
+    ack.phase_err_ticks = 0;
+
+    for (cycle = 0U; cycle < 40U; cycle++)
+    {
+        uint16_t cur_seq = fsm.seq12;
+
+        prev_wake = now;
+        check(sensor_fsm_step(&fsm, now, SENSOR_STEADY_MIN_UV, &act),
+              "s6 wrap step");
+        check(act.type == SENSOR_ACT_SAMPLE_AND_TX_DATA, "s6 wrap TX");
+        check(act.wake_rat_tick == now, "s6 wrap wake matches");
+
+        if (cur_seq == PROTO_SEQ12_MAX)
+        {
+            saw_4095 = true;
+        }
+        else if (saw_4095 && (cur_seq == 0U))
+        {
+            saw_0_after_4095 = true;
+        }
+
+        ack.echo_seq_low = (uint8_t)(cur_seq & 0xFFU);
+        check(sensor_fsm_on_s_ack(&fsm, &ack, now + 4000U), "s6 wrap ACK");
+
+        now = fsm.next_wake_tick;
+        check(TIME_ELAPSED(now, prev_wake) == SENSOR_CYCLE_TICKS,
+              "s6 exact 30 s wake alignment across wrap");
+        if (now < prev_wake)
+        {
+            wrapped_rat = true;
+        }
+    }
+
+    check(wrapped_rat, "s6 crossed 32-bit RAT 0xFFFFFFFF -> 0");
+    check(saw_4095 && saw_0_after_4095, "s6 seq12 wrapped 4095 -> 0");
+}
+
 int main(void)
 {
     test_init_and_restore_validation();
@@ -418,6 +875,10 @@ int main(void)
     test_scenario2a_segmented_sniff_tiling();
     test_scenario2b_multi_relay_select_and_join();
     test_scenario2c_join_reject_and_timeout();
+    test_scenario3_steady_pi_drift_and_jumps();
+    test_scenario4_l2_retry_preserves_seq_and_sample();
+    test_scenario5_three_missed_rounds_reacquire();
+    test_scenario6_wrap_seq12_and_brownout();
 
     printf("sensor_fsm_test: PASS\n");
     return EXIT_SUCCESS;

@@ -89,7 +89,7 @@ bool sensor_fsm_restore_binding(sensor_fsm_t *fsm,
     fsm->l2_retry_attempt = 0U;
     fsm->recharge_pending = false;
     fsm->drift_ticks_per_cycle = 0;
-    fsm->nominal_l1_sf_anchor_tick = now_rat_tick;
+    fsm->nominal_l1_sf_anchor_tick = now_rat_tick - SENSOR_L1_TX_OFFSET_TICKS;
     fsm->next_wake_tick = now_rat_tick;
 
     return true;
@@ -290,6 +290,63 @@ bool sensor_fsm_step(sensor_fsm_t *fsm,
         return true;
     }
 
+    if ((fsm->state == SENSOR_FSM_STEADY_L1) ||
+        (fsm->state == SENSOR_FSM_RETRY_L2))
+    {
+        if (!fsm->binding.valid)
+        {
+            fsm->state = SENSOR_FSM_CHARGE_WAIT;
+            fsm->next_wake_tick = now_rat_tick;
+            action->type = SENSOR_ACT_SLEEP;
+            action->wake_rat_tick = fsm->next_wake_tick;
+            return true;
+        }
+
+        if (TIME_BEFORE(now_rat_tick, fsm->next_wake_tick))
+        {
+            action->type = SENSOR_ACT_SLEEP;
+            action->wake_rat_tick = fsm->next_wake_tick;
+            return true;
+        }
+
+        /* 稳态欠压保护：跳过本轮发送但保留配对绑定与超帧相位节拍。 */
+        if (supply_uv < SENSOR_STEADY_MIN_UV)
+        {
+            fsm->nominal_l1_sf_anchor_tick = apply_phase_offset(
+                fsm->nominal_l1_sf_anchor_tick + SENSOR_CYCLE_TICKS,
+                fsm->drift_ticks_per_cycle);
+            fsm->next_wake_tick = fsm->nominal_l1_sf_anchor_tick +
+                                  SENSOR_L1_TX_OFFSET_TICKS;
+            fsm->state = SENSOR_FSM_STEADY_L1;
+            fsm->l2_retry_attempt = 0U;
+            fsm->has_cached_sample = false;
+            action->type = SENSOR_ACT_SLEEP;
+            action->wake_rat_tick = fsm->next_wake_tick;
+            return true;
+        }
+
+        action->type = SENSOR_ACT_SAMPLE_AND_TX_DATA;
+        action->channel = fsm->binding.local_ch;
+        action->rx_window_ms = SENSOR_L2_RX_WINDOW_MS;
+        action->wake_rat_tick = now_rat_tick;
+        action->need_sample = (fsm->state == SENSOR_FSM_STEADY_L1);
+
+        if (fsm->has_cached_sample)
+        {
+            tx_len = sensor_fsm_build_s_data(fsm,
+                                             action->tx_buf,
+                                             SENSOR_TX_BUF_MAX);
+            if (tx_len != PROTO_S_DATA_LEN)
+            {
+                return false;
+            }
+
+            action->tx_len = (uint8_t)tx_len;
+        }
+
+        return true;
+    }
+
     action->type = SENSOR_ACT_SLEEP;
     action->wake_rat_tick = fsm->next_wake_tick;
     return true;
@@ -409,4 +466,180 @@ bool sensor_fsm_on_join_rsp(sensor_fsm_t *fsm,
     fsm->state = SENSOR_FSM_STEADY_L1;
 
     return true;
+}
+
+bool sensor_fsm_set_measurement(sensor_fsm_t *fsm,
+                                int16_t temp_centi_c,
+                                uint16_t hum_centi_pct)
+{
+    if (fsm == NULL)
+    {
+        return false;
+    }
+
+    fsm->cached_temp_centi_c = temp_centi_c;
+    fsm->cached_hum_centi_pct = hum_centi_pct;
+    fsm->has_cached_sample = true;
+    return true;
+}
+
+size_t sensor_fsm_build_s_data(const sensor_fsm_t *fsm,
+                               uint8_t *buf,
+                               size_t max_len)
+{
+    proto_s_data_t frame;
+
+    if ((fsm == NULL) || (buf == NULL) || (max_len < PROTO_S_DATA_LEN))
+    {
+        return 0U;
+    }
+
+    if ((!fsm->binding.valid) || (!fsm->has_cached_sample))
+    {
+        return 0U;
+    }
+
+    frame.slot_id = fsm->binding.slot_id;
+    frame.is_l2_retry = (fsm->state == SENSOR_FSM_RETRY_L2);
+    frame.record.area_id = fsm->binding.area_id;
+    frame.record.sensor_id = fsm->cfg.sensor_id;
+    frame.record.temp_centi_c = fsm->cached_temp_centi_c;
+    frame.record.hum_centi_pct = fsm->cached_hum_centi_pct;
+    frame.record.seq12 = (uint16_t)(fsm->seq12 & PROTO_SEQ12_MASK);
+    frame.record.age4 = 0U;
+
+    return proto_encode_s_data(&frame, buf, max_len);
+}
+
+bool sensor_fsm_on_s_ack(sensor_fsm_t *fsm,
+                         const proto_s_ack_t *ack,
+                         uint32_t now_rat_tick)
+{
+    int32_t err;
+    int32_t new_drift;
+    uint32_t next_anchor;
+
+    if ((fsm == NULL) || (ack == NULL) || (!fsm->binding.valid))
+    {
+        return false;
+    }
+
+    if ((fsm->state != SENSOR_FSM_STEADY_L1) &&
+        (fsm->state != SENSOR_FSM_RETRY_L2))
+    {
+        return false;
+    }
+
+    if ((ack->slot_id != fsm->binding.slot_id) ||
+        (ack->echo_seq_low != (uint8_t)(fsm->seq12 & 0xFFU)))
+    {
+        return false;
+    }
+
+    if (ack->rejoin_req)
+    {
+        fsm->binding.valid = false;
+        fsm->best_bcn.valid = false;
+        fsm->has_cached_sample = false;
+        fsm->state = SENSOR_FSM_CHARGE_WAIT;
+        fsm->next_wake_tick = now_rat_tick + SENSOR_RECHARGE_SLEEP_TICKS;
+        return true;
+    }
+
+    /* 仅在小相偏区间更新频偏估计，忽略饱和跳变以避免积分项污染。 */
+    err = (int32_t)ack->phase_err_ticks;
+    if ((err >= -SENSOR_DRIFT_UPDATE_MAX_ERR) &&
+        (err <= SENSOR_DRIFT_UPDATE_MAX_ERR))
+    {
+        new_drift = fsm->drift_ticks_per_cycle + (err / 2);
+        if (new_drift > SENSOR_DRIFT_CLAMP_TICKS)
+        {
+            new_drift = SENSOR_DRIFT_CLAMP_TICKS;
+        }
+        else if (new_drift < -SENSOR_DRIFT_CLAMP_TICKS)
+        {
+            new_drift = -SENSOR_DRIFT_CLAMP_TICKS;
+        }
+        fsm->drift_ticks_per_cycle = new_drift;
+    }
+
+    next_anchor = fsm->nominal_l1_sf_anchor_tick + SENSOR_CYCLE_TICKS;
+    next_anchor = apply_phase_offset(next_anchor, err);
+    next_anchor = apply_phase_offset(next_anchor, fsm->drift_ticks_per_cycle);
+    fsm->nominal_l1_sf_anchor_tick = next_anchor;
+    fsm->next_wake_tick = next_anchor + SENSOR_L1_TX_OFFSET_TICKS;
+
+    fsm->missed_rounds = 0U;
+    fsm->l2_retry_attempt = 0U;
+    fsm->has_cached_sample = false;
+    fsm->seq12 = (uint16_t)((fsm->seq12 + 1U) & PROTO_SEQ12_MASK);
+    fsm->state = SENSOR_FSM_STEADY_L1;
+
+    return true;
+}
+
+void sensor_fsm_on_tx_timeout(sensor_fsm_t *fsm, uint32_t now_rat_tick)
+{
+    if (fsm == NULL)
+    {
+        return;
+    }
+
+    if (fsm->state == SENSOR_FSM_JOINING)
+    {
+        if (fsm->join_attempts >= SENSOR_JOIN_MAX_ATTEMPTS)
+        {
+            fsm->best_bcn.valid = false;
+            fsm->state = SENSOR_FSM_CHARGE_WAIT;
+            fsm->next_wake_tick = now_rat_tick + SENSOR_RECHARGE_SLEEP_TICKS;
+        }
+    }
+    else if (fsm->state == SENSOR_FSM_STEADY_L1)
+    {
+        /* 保留当前 seq12 与缓存采样值，转入 +1 超帧 L2 局部重传。 */
+        fsm->state = SENSOR_FSM_RETRY_L2;
+        fsm->l2_retry_attempt = 1U;
+        fsm->next_wake_tick = fsm->nominal_l1_sf_anchor_tick +
+                              SENSOR_SUPERFRAME_TICKS +
+                              SENSOR_L2_TX_OFFSET_TICKS;
+    }
+    else if (fsm->state == SENSOR_FSM_RETRY_L2)
+    {
+        if (fsm->l2_retry_attempt < PROTO_L2_MAX_ATTEMPTS)
+        {
+            fsm->l2_retry_attempt++;
+            fsm->next_wake_tick = fsm->nominal_l1_sf_anchor_tick +
+                                  ((uint32_t)fsm->l2_retry_attempt *
+                                   SENSOR_SUPERFRAME_TICKS) +
+                                  SENSOR_L2_TX_OFFSET_TICKS;
+        }
+        else
+        {
+            fsm->missed_rounds++;
+            fsm->l2_retry_attempt = 0U;
+            fsm->has_cached_sample = false;
+            fsm->seq12 = (uint16_t)((fsm->seq12 + 1U) & PROTO_SEQ12_MASK);
+
+            if (fsm->missed_rounds >= fsm->cfg.max_missed_rounds)
+            {
+                fsm->binding.valid = false;
+                fsm->best_bcn.valid = false;
+                fsm->state = SENSOR_FSM_CHARGE_WAIT;
+                fsm->next_wake_tick = now_rat_tick;
+            }
+            else
+            {
+                fsm->nominal_l1_sf_anchor_tick = apply_phase_offset(
+                    fsm->nominal_l1_sf_anchor_tick + SENSOR_CYCLE_TICKS,
+                    fsm->drift_ticks_per_cycle);
+                fsm->next_wake_tick = fsm->nominal_l1_sf_anchor_tick +
+                                      SENSOR_L1_TX_OFFSET_TICKS;
+                fsm->state = SENSOR_FSM_STEADY_L1;
+            }
+        }
+    }
+    else
+    {
+        /* CHARGE_WAIT 与 SCAN_BCN 态无发送超时动作。 */
+    }
 }

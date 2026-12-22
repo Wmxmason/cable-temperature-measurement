@@ -28,6 +28,9 @@
 #define SENSOR_L0_BCN_SFD_OFFSET_TICKS 34560U                                  /* L0 信标 SFD 偏移（+8.64 ms） */
 #define SENSOR_L2_RX_WINDOW_MS         12U                                     /* 同槽监听窗（JOIN_RSP/S_ACK） */
 #define SENSOR_JOIN_MAX_ATTEMPTS       3U                                      /* 放弃前最大 L2 入网尝试次数 */
+#define SENSOR_STEADY_MIN_UV           3200000U                                /* 稳态 L1/L2 发送欠压门限（3.2 V） */
+#define SENSOR_DRIFT_UPDATE_MAX_ERR    16000                                   /* 频偏更新最大相偏（4.00 ms） */
+#define SENSOR_DRIFT_CLAMP_TICKS       12000                                   /* 频偏限幅（+-100 ppm / 30 s） */
 
 /**
  * @brief V3.0 传感器节点主状态枚举。
@@ -152,7 +155,7 @@ bool sensor_fsm_init(sensor_fsm_t *fsm,
  * @note 会校验 slot_id < 9、sf_nom 与 local_ch 与 proto_v3 调度公式一致。
  * @param fsm          状态机实例指针。
  * @param binding      待恢复的绑定信息指针。
- * @param now_rat_tick 当前 4 MHz RAT 时间戳（用作初始超帧锚点）。
+ * @param now_rat_tick 当前 4 MHz RAT 时间戳（首次稳态唤醒时刻）。
  * @return 绑定合法且恢复成功返回 true，否则返回 false 且不修改状态机。
  */
 bool sensor_fsm_restore_binding(sensor_fsm_t *fsm,
@@ -214,5 +217,48 @@ bool sensor_fsm_on_bcn_rx(sensor_fsm_t *fsm,
 bool sensor_fsm_on_join_rsp(sensor_fsm_t *fsm,
                             const proto_join_rsp_t *rsp,
                             uint32_t rx_sfd_rat_tick);
+
+/**
+ * @brief 缓存本轮采集到的温湿度测量值供 L1 首次发送与 L2 重传复用。
+ * @param fsm           状态机实例指针。
+ * @param temp_centi_c  温度（0.01 C/LSB）。
+ * @param hum_centi_pct 湿度（0.01 %RH/LSB）。
+ * @return 参数合法且缓存成功返回 true，否则返回 false。
+ */
+bool sensor_fsm_set_measurement(sensor_fsm_t *fsm,
+                                int16_t temp_centi_c,
+                                uint16_t hum_centi_pct);
+
+/**
+ * @brief 使用当前绑定、缓存测量值及 seq12 编码 13 字节 S_DATA 帧。
+ * @note 处于 RETRY_L2 时自动置位 is_l2_retry=true，并保持相同 seq12 与采样值。
+ * @param fsm     状态机实例指针。
+ * @param buf     目标发送缓冲区。
+ * @param max_len 目标缓冲区容量（至少 PROTO_S_DATA_LEN）。
+ * @return 成功返回 PROTO_S_DATA_LEN（13），失败返回 0。
+ */
+size_t sensor_fsm_build_s_data(const sensor_fsm_t *fsm,
+                               uint8_t *buf,
+                               size_t max_len);
+
+/**
+ * @brief 在稳态或 L2 重传态处理 S_ACK，执行 PI 相位/频偏闭环跟踪并推进周期。
+ * @note 会校验 slot_id 与 echo_seq_low 匹配；不匹配时拒绝且不修改任何状态。
+ * @param fsm          状态机实例指针。
+ * @param ack          已解码的 S_ACK 帧指针。
+ * @param now_rat_tick 当前 4 MHz RAT 时间戳。
+ * @return 帧被接受并处理返回 true，否则返回 false。
+ */
+bool sensor_fsm_on_s_ack(sensor_fsm_t *fsm,
+                         const proto_s_ack_t *ack,
+                         uint32_t now_rat_tick);
+
+/**
+ * @brief 处理发送后的同槽监听超时（JOIN_RSP 或 S_ACK 未到达）。
+ * @note 稳态超时转入确定性 +1/+2 超帧 L2 重传，连续 3 轮失联后丢弃绑定重扫。
+ * @param fsm          状态机实例指针。
+ * @param now_rat_tick 当前 4 MHz RAT 时间戳。
+ */
+void sensor_fsm_on_tx_timeout(sensor_fsm_t *fsm, uint32_t now_rat_tick);
 
 #endif                                                                         /* SENSOR_FSM_H */
