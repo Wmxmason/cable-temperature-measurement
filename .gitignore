@@ -15,8 +15,25 @@ compile_commands.json
 *.obj
 *.o
 *.d
+*.d_raw
+*.lst
 *.out
 *.map
+*.bin
+*.hex
+*.exe
+*_linkInfo.xml
+
+# Local build, test, and temporary artifacts
+build/
+test-out/
+*.log
+*.tmp
+HANDOFF.md
+
+# Python cache
+__pycache__/
+*.pyc
 
 # Operating-system files
 Thumbs.db
