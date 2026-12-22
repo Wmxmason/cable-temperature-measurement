@@ -21,11 +21,12 @@ typedef struct
 static ADC_Handle ntc_adc;
 static ADC_Handle ntc_supply_adc;
 static PIN_State ntc_pin_state;
+static PIN_Handle ntc_pin;
 
-/* 3V3-433 → NTC → DIO5 → R5(10kΩ) → DIO6，DIO6 拉低形成分压。 */
+/* 3V3-433 → NTC → DIO5 → R5(10kΩ) → DIO6，空闲高阻以消除待机分压漏电。 */
 static const PIN_Config ntc_pin_table[] = {
     Board_DIO6_AUX_SDA | PIN_INPUT_DIS | PIN_NOPULL | PIN_IRQ_DIS |
-    PIN_GPIO_OUTPUT_EN | PIN_GPIO_LOW | PIN_PUSHPULL | PIN_DRVSTR_MIN,
+    PIN_GPIO_OUTPUT_DIS | PIN_GPIO_LOW | PIN_PUSHPULL | PIN_DRVSTR_MIN,
     PIN_TERMINATE
 };
 
@@ -55,6 +56,7 @@ bool ntc_init(void)
     ADC_Params params;
     ADC_Handle adc;
     ADC_Handle supply_adc;
+    PIN_Handle pin;
 
     if (ntc_adc != NULL)
     {
@@ -76,13 +78,15 @@ bool ntc_init(void)
         return false;
     }
 
-    if (PIN_open(&ntc_pin_state, ntc_pin_table) == NULL)
+    pin = PIN_open(&ntc_pin_state, ntc_pin_table);
+    if (pin == NULL)
     {
         ADC_close(supply_adc);
         ADC_close(adc);
         return false;
     }
 
+    ntc_pin = pin;
     ntc_adc = adc;
     ntc_supply_adc = supply_adc;
     return true;
@@ -100,9 +104,11 @@ ntc_status_t ntc_read_with_stats(int32_t *temperature_centi_c, ntc_sample_stats_
     uint32_t supply_uv;
     uint32_t adc_uv;
     uint32_t sample;
+    bool sample_ok;
+    bool disable_ok;
     float resistance_ohm;
 
-    if (ntc_adc == NULL)
+    if (ntc_adc == NULL || ntc_pin == NULL)
     {
         return NTC_ERROR_INIT;
     }
@@ -112,14 +118,36 @@ ntc_status_t ntc_read_with_stats(int32_t *temperature_centi_c, ntc_sample_stats_
         return NTC_ERROR_INPUT;
     }
 
-    /* VDDS 与 3V3-433 经磁珠相连，两路均用固定参考和工厂校准。 */
+    /* 仅在采样窗口内将 DIO6 拉低形成分压，降低待机漏电流。 */
+    if (PIN_setOutputValue(ntc_pin, Board_DIO6_AUX_SDA, 0U) != PIN_SUCCESS)
+    {
+        return NTC_ERROR_ADC;
+    }
+
+    if (PIN_setOutputEnable(ntc_pin, Board_DIO6_AUX_SDA, true) != PIN_SUCCESS)
+    {
+        (void)PIN_setOutputEnable(ntc_pin, Board_DIO6_AUX_SDA, false);
+        return NTC_ERROR_ADC;
+    }
+
+    sample_ok = true;
+    /* VDDS 与 3V3-433 经磁珠相连；先采 VDDS 可为 DIO5 提供自然建立时间。 */
     for (sample = 0U; sample < NTC_SAMPLE_COUNT; sample++)
     {
         if (!ntc_sample_voltage(ntc_supply_adc, &supply_samples) ||
             !ntc_sample_voltage(ntc_adc, &node_samples))
         {
-            return NTC_ERROR_ADC;
+            sample_ok = false;
+            break;
         }
+    }
+
+    /* 无论采样成败均恢复 DIO6 高阻态，再统一检查错误。 */
+    disable_ok = (PIN_setOutputEnable(ntc_pin, Board_DIO6_AUX_SDA, false) ==
+                  PIN_SUCCESS);
+    if (!sample_ok || !disable_ok)
+    {
+        return NTC_ERROR_ADC;
     }
 
     supply_uv = (uint32_t)(supply_samples.sum_uv / NTC_SAMPLE_COUNT);

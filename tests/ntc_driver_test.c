@@ -19,6 +19,13 @@ static unsigned int adc_init_count;
 static unsigned int pin_open_count;
 static uint_least8_t failed_open_index = UINT_LEAST8_MAX;
 static int pin_open_fails;
+static int pin_set_value_fails;
+static int pin_enable_fails;
+static int pin_disable_fails;
+static bool pin_output_enabled;
+static uint32_t pin_output_value;
+static unsigned int pin_enable_count;
+static unsigned int pin_disable_count;
 static int supply_convert_status;
 static int ntc_convert_status;
 static uint32_t supply_uv;
@@ -47,6 +54,13 @@ static void reset_mock(void)
     pin_open_count = 0U;
     failed_open_index = UINT_LEAST8_MAX;
     pin_open_fails = 0;
+    pin_set_value_fails = 0;
+    pin_enable_fails = 0;
+    pin_disable_fails = 0;
+    pin_output_enabled = false;
+    pin_output_value = 1U;
+    pin_enable_count = 0U;
+    pin_disable_count = 0U;
     supply_convert_status = ADC_STATUS_SUCCESS;
     ntc_convert_status = ADC_STATUS_SUCCESS;
     supply_uv = 3300000U;
@@ -99,6 +113,8 @@ int_fast16_t ADC_convert(ADC_Handle handle, uint16_t *value)
         return ADC_STATUS_SUCCESS;
     }
 
+    require(pin_output_enabled && pin_output_value == 0U,
+            "DIO6 must be driven low during NTC conversion");
     if (ntc_convert_status != ADC_STATUS_SUCCESS)
     {
         return ntc_convert_status;
@@ -131,6 +147,40 @@ PIN_Handle PIN_open(PIN_State *state, const PIN_Config pin_list[])
     return pin_open_fails ? NULL : state;
 }
 
+PIN_Status PIN_setOutputEnable(PIN_Handle handle, PIN_Id pinId,
+                               bool outputEnable)
+{
+    require(handle != NULL && pinId == Board_DIO6_AUX_SDA,
+            "unexpected PIN_setOutputEnable target");
+    if (outputEnable)
+    {
+        if (pin_enable_fails)
+        {
+            return PIN_NO_ACCESS;
+        }
+        pin_output_enabled = true;
+        pin_enable_count++;
+        return PIN_SUCCESS;
+    }
+
+    /* 即使注入关闭失败仍记录已尝试关断，避免掩盖后续状态断言。 */
+    pin_output_enabled = false;
+    pin_disable_count++;
+    return pin_disable_fails ? PIN_NO_ACCESS : PIN_SUCCESS;
+}
+
+PIN_Status PIN_setOutputValue(PIN_Handle handle, PIN_Id pinId, uint32_t val)
+{
+    require(handle != NULL && pinId == Board_DIO6_AUX_SDA,
+            "unexpected PIN_setOutputValue target");
+    if (pin_set_value_fails)
+    {
+        return PIN_NO_ACCESS;
+    }
+    pin_output_value = val;
+    return PIN_SUCCESS;
+}
+
 static void require_read(uint32_t new_supply_uv, uint32_t new_ntc_uv,
                          int32_t expected_centi_c, const char *message)
 {
@@ -140,6 +190,8 @@ static void require_read(uint32_t new_supply_uv, uint32_t new_ntc_uv,
     ntc_uv = new_ntc_uv;
     require(ntc_read(&actual) == NTC_OK, message);
     require(abs(actual - expected_centi_c) <= 1, message);
+    require(!pin_output_enabled && pin_enable_count == pin_disable_count,
+            "DIO6 was not restored to high-Z after read");
 }
 
 static void require_error(uint32_t new_supply_uv, uint32_t new_ntc_uv,
@@ -152,6 +204,8 @@ static void require_error(uint32_t new_supply_uv, uint32_t new_ntc_uv,
     ntc_uv = new_ntc_uv;
     require(ntc_read(&actual) == expected, message);
     require(actual == sentinel, "read error changed output");
+    require(!pin_output_enabled && pin_enable_count == pin_disable_count,
+            "DIO6 was not restored to high-Z after read error");
 }
 
 static void test_normal(void)
@@ -166,9 +220,10 @@ static void test_normal(void)
     require(adc_init_count == 1U && adc_open_count == 2U && pin_open_count == 1U,
             "initialization resource sequence is incorrect");
     require((requested_pin_config & 0xffU) == Board_DIO6_AUX_SDA &&
-            (requested_pin_config & PIN_GPIO_OUTPUT_EN) != 0U &&
-            (requested_pin_config & PIN_GPIO_LOW) != 0U,
-            "DIO6 is not requested as a low GPIO output");
+            (requested_pin_config & PIN_GPIO_OUTPUT_EN) == 0U &&
+            (requested_pin_config & PIN_GPIO_LOW) != 0U &&
+            !pin_output_enabled,
+            "DIO6 is not initialized as high-Z with low latch");
     require(ntc_init() && adc_open_count == 2U && pin_open_count == 1U,
             "repeated initialization reopened resources");
 
@@ -280,11 +335,49 @@ static void test_pin_open_failure(void)
     require(ntc_read(&actual) == NTC_ERROR_INIT, "failed initialization published state");
 }
 
+static void test_pin_gate_failure(void)
+{
+    const int32_t sentinel = 123456789;
+    int32_t actual = sentinel;
+
+    reset_mock();
+    require(ntc_init(), "pin gate failure test initialization failed");
+
+    pin_set_value_fails = 1;
+    require(ntc_read(&actual) == NTC_ERROR_ADC && actual == sentinel,
+            "PIN_setOutputValue failure did not return NTC_ERROR_ADC");
+    require(!pin_output_enabled,
+            "DIO6 must remain disabled after PIN_setOutputValue failure");
+    pin_set_value_fails = 0;
+
+    pin_enable_fails = 1;
+    require(ntc_read(&actual) == NTC_ERROR_ADC && actual == sentinel,
+            "PIN_setOutputEnable(true) failure did not return NTC_ERROR_ADC");
+    require(!pin_output_enabled,
+            "DIO6 must remain disabled after PIN_setOutputEnable(true) failure");
+    pin_enable_fails = 0;
+
+    pin_disable_fails = 1;
+    require(ntc_read(&actual) == NTC_ERROR_ADC && actual == sentinel,
+            "PIN_setOutputEnable(false) failure did not return NTC_ERROR_ADC");
+    require(!pin_output_enabled,
+            "DIO6 must be disabled after PIN_setOutputEnable(false) failure");
+    pin_disable_fails = 0;
+
+    supply_uv = 3300000U;
+    ntc_uv = 1650000U;
+    require(ntc_read(&actual) == NTC_OK && abs(actual - 2500) <= 1 &&
+            !pin_output_enabled,
+            "read did not recover after PIN gate failures");
+}
+
 int main(int argc, char *argv[])
 {
     if (argc != 2)
     {
-        (void)fprintf(stderr, "usage: %s normal|average|ntc-open|supply-open|pin-open\n", argv[0]);
+        (void)fprintf(stderr,
+                      "usage: %s normal|average|ntc-open|supply-open|pin-open|pin-gate-fail\n",
+                      argv[0]);
         return EXIT_FAILURE;
     }
     if (strcmp(argv[1], "normal") == 0)
@@ -306,6 +399,10 @@ int main(int argc, char *argv[])
     else if (strcmp(argv[1], "pin-open") == 0)
     {
         test_pin_open_failure();
+    }
+    else if (strcmp(argv[1], "pin-gate-fail") == 0)
+    {
+        test_pin_gate_failure();
     }
     else
     {
