@@ -88,6 +88,19 @@ $ProtoV3Exe = Join-Path $HostBinDir "ctm_proto_v3_test.exe"
 ))
 [void](Invoke-Checked -Label "Run proto_v3_test" -FilePath $ProtoV3Exe -Arguments @())
 
+$SensorFsmExe = Join-Path $HostBinDir "ctm_sensor_fsm_test.exe"
+[void](Invoke-Checked -Label "Build sensor_fsm_test" -FilePath $GccExe -Arguments (
+    $GccCommonFlags + @(
+        "-I", (Join-Path $RepoRoot "Core\Inc"),
+        "-I", (Join-Path $RepoRoot "Middlewares\Proto\Inc"),
+        (Join-Path $RepoRoot "tests\sensor_fsm_test.c"),
+        (Join-Path $RepoRoot "Middlewares\Proto\Src\sensor_fsm.c"),
+        (Join-Path $RepoRoot "Core\Src\proto_v3.c"),
+        "-o", $SensorFsmExe
+    )
+))
+[void](Invoke-Checked -Label "Run sensor_fsm_test" -FilePath $SensorFsmExe -Arguments @())
+
 # 3. TI armcl 18.12.5.LTS Cortex-M3 cross-compile check (zero warnings)
 $ArmSources = @()
 foreach ($dir in @("Core\Src", "Driver\Src", "Tasks\Src", "Middlewares\Proto\Src", "Middlewares\Relay\Src")) {

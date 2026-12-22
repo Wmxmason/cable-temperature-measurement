@@ -25,6 +25,9 @@
 #define SENSOR_RECHARGE_SLEEP_TICKS   40000000U                                /* 分段间补能休眠（10 s） */
 #define SENSOR_MAX_MISSED_ROUNDS      3U                                       /* 连续失联重入网阈值（3 轮） */
 #define SENSOR_TX_BUF_MAX             16U                                      /* 发送帧缓冲上限（字节） */
+#define SENSOR_L0_BCN_SFD_OFFSET_TICKS 34560U                                  /* L0 信标 SFD 偏移（+8.64 ms） */
+#define SENSOR_L2_RX_WINDOW_MS         12U                                     /* 同槽监听窗（JOIN_RSP/S_ACK） */
+#define SENSOR_JOIN_MAX_ATTEMPTS       3U                                      /* 放弃前最大 L2 入网尝试次数 */
 
 /**
  * @brief V3.0 传感器节点主状态枚举。
@@ -171,5 +174,45 @@ sensor_fsm_state_t sensor_fsm_get_state(const sensor_fsm_t *fsm);
  */
 bool sensor_fsm_get_binding(const sensor_fsm_t *fsm,
                             sensor_binding_t *binding);
+
+/**
+ * @brief 驱动传感器状态机单步推进并输出下一硬件动作。
+ * @note 内部所有 32 位 4 MHz RAT 时间戳比较均使用 time_wrap.h 回绕安全宏。
+ * @param fsm          状态机实例指针。
+ * @param now_rat_tick 当前 4 MHz RAT 时间戳。
+ * @param supply_uv    当前电容/供电电压（uV）。
+ * @param action       输出动作描述符指针。
+ * @return 参数合法且动作生成成功返回 true，否则返回 false。
+ */
+bool sensor_fsm_step(sensor_fsm_t *fsm,
+                     uint32_t now_rat_tick,
+                     uint32_t supply_uv,
+                     sensor_fsm_action_t *action);
+
+/**
+ * @brief 在扫描态处理接收到的区域信标并筛选最强可入网候选。
+ * @note 仅当处于 SCAN_BCN、join_permit=true 且 occupied_mask 未占满 9 槽位时接受。
+ * @param fsm             状态机实例指针。
+ * @param bcn             已解码的区域信标帧指针。
+ * @param rssi_dbm        接收信号强度（dBm）。
+ * @param rx_sfd_rat_tick 信标 SFD 捕获时刻 4 MHz RAT 时间戳。
+ * @return 信标符合候选条件并被处理返回 true，否则返回 false。
+ */
+bool sensor_fsm_on_bcn_rx(sensor_fsm_t *fsm,
+                          const proto_area_bcn_t *bcn,
+                          int8_t rssi_dbm,
+                          uint32_t rx_sfd_rat_tick);
+
+/**
+ * @brief 在入网态处理区域中继返回的 JOIN_RSP 并完成初始超帧相位对齐。
+ * @note 拒绝或满额响应将清除候选并回退至 CHARGE_WAIT 等待补能后重扫。
+ * @param fsm             状态机实例指针。
+ * @param rsp             已解码的入网响应帧指针。
+ * @param rx_sfd_rat_tick 响应 SFD 捕获时刻 4 MHz RAT 时间戳。
+ * @return 接受并成功进入 STEADY_L1 返回 true，否则返回 false。
+ */
+bool sensor_fsm_on_join_rsp(sensor_fsm_t *fsm,
+                            const proto_join_rsp_t *rsp,
+                            uint32_t rx_sfd_rat_tick);
 
 #endif                                                                         /* SENSOR_FSM_H */
