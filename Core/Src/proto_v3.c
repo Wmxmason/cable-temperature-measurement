@@ -787,3 +787,150 @@ bool proto_decode_agg_data(const uint8_t *buf,
     *frame = tmp;
     return true;
 }
+
+size_t proto_encode_chain_ack(const proto_chain_ack_t *frame,
+                              uint8_t *buf,
+                              size_t max_len)
+{
+    uint8_t flow;
+    uint8_t ctrl;
+
+    if ((frame == NULL) || (buf == NULL) || (max_len < PROTO_CHAIN_ACK_LEN))
+    {
+        return 0U;
+    }
+
+    if ((unsigned int)frame->flow_ctrl > (unsigned int)PROTO_FLOW_BUSY_HOLD)
+    {
+        return 0U;
+    }
+
+    flow = (uint8_t)((uint8_t)frame->flow_ctrl & PROTO_FLOW_CTRL_MASK);
+    ctrl = (uint8_t)(((uint8_t)PROTO_FRAME_CHAIN_ACK <<
+                      PROTO_FRAME_TYPE_SHIFT) |
+                     (flow << PROTO_FLOW_CTRL_SHIFT) |
+                     (frame->is_bypass_ack ? PROTO_FLAG_BIT0_MASK : 0U));
+    buf[0] = ctrl;
+    buf[1] = frame->echo_batch_seq;
+    buf[2] = frame->sched_ver;
+    buf[3] = frame->sync_level;
+    proto_put_i16_le(&buf[4], frame->phase_err_ticks);
+    return PROTO_CHAIN_ACK_LEN;
+}
+
+bool proto_decode_chain_ack(const uint8_t *buf,
+                            size_t len,
+                            proto_chain_ack_t *frame)
+{
+    proto_frame_type_t ftype;
+    uint8_t raw_flow;
+
+    if ((buf == NULL) || (frame == NULL) || (len != PROTO_CHAIN_ACK_LEN))
+    {
+        return false;
+    }
+
+    if (!proto_peek_frame_type(buf, len, &ftype) ||
+        (ftype != PROTO_FRAME_CHAIN_ACK))
+    {
+        return false;
+    }
+
+    if ((buf[0] & PROTO_CHAIN_ACK_RSV_MASK) != 0U)
+    {
+        return false;
+    }
+
+    raw_flow = (uint8_t)((buf[0] >> PROTO_FLOW_CTRL_SHIFT) &
+                         PROTO_FLOW_CTRL_MASK);
+    if (raw_flow > (uint8_t)PROTO_FLOW_BUSY_HOLD)
+    {
+        return false;
+    }
+
+    frame->flow_ctrl = (proto_flow_ctrl_t)raw_flow;
+    frame->is_bypass_ack = ((buf[0] & PROTO_FLAG_BIT0_MASK) != 0U);
+    frame->echo_batch_seq = buf[1];
+    frame->sched_ver = buf[2];
+    frame->sync_level = buf[3];
+    frame->phase_err_ticks = proto_get_i16_le(&buf[4]);
+    return true;
+}
+
+size_t proto_encode_keepalive_probe(const proto_keepalive_probe_t *frame,
+                                    uint8_t *buf,
+                                    size_t max_len)
+{
+    uint8_t sub;
+    uint8_t ctrl;
+
+    if ((frame == NULL) || (buf == NULL) ||
+        (max_len < PROTO_KEEPALIVE_PROBE_LEN))
+    {
+        return 0U;
+    }
+
+    if ((unsigned int)frame->subtype > (unsigned int)PROTO_PROBE_SYNC_VERIFY)
+    {
+        return 0U;
+    }
+
+    sub = (uint8_t)((uint8_t)frame->subtype & PROTO_PROBE_SUBTYPE_MASK);
+    ctrl = (uint8_t)(((uint8_t)PROTO_FRAME_KEEPALIVE_PROBE <<
+                      PROTO_FRAME_TYPE_SHIFT) |
+                     (sub << PROTO_PROBE_SUBTYPE_SHIFT) |
+                     (frame->is_reply ? PROTO_FLAG_BIT0_MASK : 0U));
+    buf[0] = ctrl;
+    proto_put_u16_le(&buf[1], frame->hop_dst);
+    proto_put_u16_le(&buf[3], frame->hop_src);
+    buf[5] = frame->probe_seq;
+    buf[6] = (uint8_t)frame->level_or_rssi;
+    return PROTO_KEEPALIVE_PROBE_LEN;
+}
+
+bool proto_decode_keepalive_probe(const uint8_t *buf,
+                                  size_t len,
+                                  proto_keepalive_probe_t *frame)
+{
+    proto_frame_type_t ftype;
+    uint8_t raw_sub;
+
+    if ((buf == NULL) || (frame == NULL) || (len != PROTO_KEEPALIVE_PROBE_LEN))
+    {
+        return false;
+    }
+
+    if (!proto_peek_frame_type(buf, len, &ftype) ||
+        (ftype != PROTO_FRAME_KEEPALIVE_PROBE))
+    {
+        return false;
+    }
+
+    if ((buf[0] & PROTO_PROBE_RSV_MASK) != 0U)
+    {
+        return false;
+    }
+
+    raw_sub = (uint8_t)((buf[0] >> PROTO_PROBE_SUBTYPE_SHIFT) &
+                        PROTO_PROBE_SUBTYPE_MASK);
+    if (raw_sub > (uint8_t)PROTO_PROBE_SYNC_VERIFY)
+    {
+        return false;
+    }
+
+    frame->subtype = (proto_probe_subtype_t)raw_sub;
+    frame->is_reply = ((buf[0] & PROTO_FLAG_BIT0_MASK) != 0U);
+    frame->hop_dst = proto_get_u16_le(&buf[1]);
+    frame->hop_src = proto_get_u16_le(&buf[3]);
+    frame->probe_seq = buf[5];
+    if (buf[6] >= 0x80U)
+    {
+        frame->level_or_rssi = (int8_t)((int16_t)buf[6] - 256);
+    }
+    else
+    {
+        frame->level_or_rssi = (int8_t)buf[6];
+    }
+
+    return true;
+}

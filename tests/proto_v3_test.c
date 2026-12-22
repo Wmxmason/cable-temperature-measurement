@@ -1205,6 +1205,255 @@ static void test_agg_data_codec(void)
           "AGG_DATA sentinel unchanged on bad lengths/NULL");
 }
 
+static void test_chain_ack_codec(void)
+{
+    static const proto_flow_ctrl_t flows[] =
+    {
+        PROTO_FLOW_OK,
+        PROTO_FLOW_WARN_PACE,
+        PROTO_FLOW_BUSY_HOLD
+    };
+    static const int16_t err_cases[] = { -1200, INT16_MIN, 0, INT16_MAX };
+    proto_chain_ack_t src;
+    proto_chain_ack_t dst;
+    proto_chain_ack_t sentinel;
+    uint8_t wire[PROTO_CHAIN_ACK_LEN];
+    uint8_t bad[PROTO_CHAIN_ACK_LEN];
+    size_t fi;
+    uint8_t bypass;
+    size_t ei;
+
+    memset(&sentinel, 0x5A, sizeof(sentinel));
+
+    for (fi = 0U; fi < sizeof(flows) / sizeof(flows[0]); fi++)
+    {
+        for (bypass = 0U; bypass < 2U; bypass++)
+        {
+            for (ei = 0U; ei < sizeof(err_cases) / sizeof(err_cases[0]); ei++)
+            {
+                src.flow_ctrl = flows[fi];
+                src.is_bypass_ack = (bypass != 0U);
+                src.echo_batch_seq = (uint8_t)(0x40U + fi);
+                src.sched_ver = 17U;
+                src.sync_level = (uint8_t)(fi + 1U);
+                src.phase_err_ticks = err_cases[ei];
+
+                check(proto_encode_chain_ack(&src, wire, sizeof(wire)) ==
+                      PROTO_CHAIN_ACK_LEN, "encode CHAIN_ACK len 6");
+                memset(&dst, 0xFF, sizeof(dst));
+                check(proto_decode_chain_ack(wire, sizeof(wire), &dst),
+                      "decode CHAIN_ACK valid");
+                check(dst.flow_ctrl == src.flow_ctrl, "CHAIN_ACK flow_ctrl");
+                check(dst.is_bypass_ack == src.is_bypass_ack,
+                      "CHAIN_ACK is_bypass_ack");
+                check(dst.echo_batch_seq == src.echo_batch_seq,
+                      "CHAIN_ACK echo_batch_seq");
+                check(dst.sched_ver == src.sched_ver, "CHAIN_ACK sched_ver");
+                check(dst.sync_level == src.sync_level, "CHAIN_ACK sync_level");
+                check(dst.phase_err_ticks == err_cases[ei],
+                      "CHAIN_ACK phase_err_ticks");
+            }
+        }
+    }
+
+    /* 精确校验编码布局（type=6, flow=2, bypass=1 -> 0xD1）。 */
+    src.flow_ctrl = PROTO_FLOW_BUSY_HOLD;
+    src.is_bypass_ack = true;
+    src.echo_batch_seq = 0x55U;
+    src.sched_ver = 0x12U;
+    src.sync_level = 0x03U;
+    src.phase_err_ticks = -1200;
+    check(proto_encode_chain_ack(&src, wire, sizeof(wire)) ==
+          PROTO_CHAIN_ACK_LEN, "encode CHAIN_ACK wire vector");
+    check((wire[0] == 0xD1U) && (wire[1] == 0x55U) && (wire[2] == 0x12U) &&
+          (wire[3] == 0x03U) && (wire[4] == 0x50U) && (wire[5] == 0xFBU),
+          "CHAIN_ACK wire bytes match spec");
+
+    /* 拒绝非法 flow_ctrl=3（编码与解码）。 */
+    src.flow_ctrl = (proto_flow_ctrl_t)3U;
+    check(proto_encode_chain_ack(&src, wire, sizeof(wire)) == 0U,
+          "CHAIN_ACK encode rejects flow_ctrl=3");
+
+    memcpy(bad, wire, sizeof(bad));
+    bad[0] = (uint8_t)((PROTO_FRAME_CHAIN_ACK << PROTO_FRAME_TYPE_SHIFT) |
+                       (3U << PROTO_FLOW_CTRL_SHIFT));
+    dst = sentinel;
+    check(!proto_decode_chain_ack(bad, sizeof(bad), &dst),
+          "CHAIN_ACK decode rejects flow_ctrl=3");
+    check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+          "CHAIN_ACK sentinel unchanged on flow_ctrl=3");
+
+    /* 拒绝保留位 [2:1] 非零（0x02、0x04）。 */
+    memcpy(bad, wire, sizeof(bad));
+    bad[0] |= 0x02U;
+    dst = sentinel;
+    check(!proto_decode_chain_ack(bad, sizeof(bad), &dst),
+          "CHAIN_ACK rejects reserved bit 0x02");
+    check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+          "CHAIN_ACK sentinel unchanged on rsv 0x02");
+
+    memcpy(bad, wire, sizeof(bad));
+    bad[0] |= 0x04U;
+    dst = sentinel;
+    check(!proto_decode_chain_ack(bad, sizeof(bad), &dst),
+          "CHAIN_ACK rejects reserved bit 0x04");
+    check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+          "CHAIN_ACK sentinel unchanged on rsv 0x04");
+
+    /* 拒绝错误帧类型、短缓冲区、错误长度及 NULL。 */
+    memcpy(bad, wire, sizeof(bad));
+    bad[0] = (uint8_t)(PROTO_FRAME_AGG_DATA << PROTO_FRAME_TYPE_SHIFT);
+    dst = sentinel;
+    check(!proto_decode_chain_ack(bad, sizeof(bad), &dst),
+          "CHAIN_ACK rejects wrong frame type");
+    check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+          "CHAIN_ACK sentinel unchanged on wrong type");
+
+    src.flow_ctrl = PROTO_FLOW_OK;
+    check(proto_encode_chain_ack(NULL, wire, sizeof(wire)) == 0U,
+          "CHAIN_ACK encode rejects NULL frame");
+    check(proto_encode_chain_ack(&src, NULL, sizeof(wire)) == 0U,
+          "CHAIN_ACK encode rejects NULL buf");
+    check(proto_encode_chain_ack(&src, wire, PROTO_CHAIN_ACK_LEN - 1U) == 0U,
+          "CHAIN_ACK encode rejects short buf");
+
+    dst = sentinel;
+    check(!proto_decode_chain_ack(NULL, PROTO_CHAIN_ACK_LEN, &dst),
+          "CHAIN_ACK decode rejects NULL buf");
+    check(!proto_decode_chain_ack(wire, PROTO_CHAIN_ACK_LEN, NULL),
+          "CHAIN_ACK decode rejects NULL frame");
+    check(!proto_decode_chain_ack(wire, PROTO_CHAIN_ACK_LEN - 1U, &dst),
+          "CHAIN_ACK decode rejects len=5");
+    check(!proto_decode_chain_ack(wire, PROTO_CHAIN_ACK_LEN + 1U, &dst),
+          "CHAIN_ACK decode rejects len=7");
+    check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+          "CHAIN_ACK sentinel unchanged on bad args");
+}
+
+static void test_keepalive_probe_codec(void)
+{
+    static const proto_probe_subtype_t subtypes[] =
+    {
+        PROTO_PROBE_KEEPALIVE_SYNC,
+        PROTO_PROBE_LINK_PROBE,
+        PROTO_PROBE_SYNC_VERIFY
+    };
+    static const int8_t val_cases[] = { -128, -124, -85, -1, 0, 127 };
+    proto_keepalive_probe_t src;
+    proto_keepalive_probe_t dst;
+    proto_keepalive_probe_t sentinel;
+    uint8_t wire[PROTO_KEEPALIVE_PROBE_LEN];
+    uint8_t bad[PROTO_KEEPALIVE_PROBE_LEN];
+    size_t si;
+    uint8_t reply;
+    size_t vi;
+    uint8_t invalid_sub;
+
+    memset(&sentinel, 0xA5, sizeof(sentinel));
+
+    for (si = 0U; si < sizeof(subtypes) / sizeof(subtypes[0]); si++)
+    {
+        for (reply = 0U; reply < 2U; reply++)
+        {
+            for (vi = 0U; vi < sizeof(val_cases) / sizeof(val_cases[0]); vi++)
+            {
+                src.subtype = subtypes[si];
+                src.is_reply = (reply != 0U);
+                src.hop_dst = 0x0102U;
+                src.hop_src = 0x0304U;
+                src.probe_seq = (uint8_t)(0x80U + si);
+                src.level_or_rssi = val_cases[vi];
+
+                check(proto_encode_keepalive_probe(&src, wire, sizeof(wire)) ==
+                      PROTO_KEEPALIVE_PROBE_LEN,
+                      "encode KEEPALIVE_PROBE len 7");
+                memset(&dst, 0xFF, sizeof(dst));
+                check(proto_decode_keepalive_probe(wire, sizeof(wire), &dst),
+                      "decode KEEPALIVE_PROBE valid");
+                check(dst.subtype == src.subtype, "PROBE subtype");
+                check(dst.is_reply == src.is_reply, "PROBE is_reply");
+                check(dst.hop_dst == src.hop_dst, "PROBE hop_dst");
+                check(dst.hop_src == src.hop_src, "PROBE hop_src");
+                check(dst.probe_seq == src.probe_seq, "PROBE probe_seq");
+                check(dst.level_or_rssi == val_cases[vi],
+                      "PROBE level_or_rssi");
+            }
+        }
+    }
+
+    /* 精确校验编码布局（type=7, subtype=2, reply=1 -> 0xE9）。 */
+    src.subtype = PROTO_PROBE_SYNC_VERIFY;
+    src.is_reply = true;
+    src.hop_dst = 0x0022U;
+    src.hop_src = 0x0011U;
+    src.probe_seq = 0x09U;
+    src.level_or_rssi = -85;
+    check(proto_encode_keepalive_probe(&src, wire, sizeof(wire)) ==
+          PROTO_KEEPALIVE_PROBE_LEN, "encode KEEPALIVE_PROBE wire vector");
+    check((wire[0] == 0xE9U) && (wire[1] == 0x22U) && (wire[2] == 0x00U) &&
+          (wire[3] == 0x11U) && (wire[4] == 0x00U) && (wire[5] == 0x09U) &&
+          (wire[6] == 0xABU), "KEEPALIVE_PROBE wire bytes match spec");
+
+    /* 拒绝非法子类型 3..7（编码与解码）。 */
+    for (invalid_sub = 3U; invalid_sub <= 7U; invalid_sub++)
+    {
+        src.subtype = (proto_probe_subtype_t)invalid_sub;
+        check(proto_encode_keepalive_probe(&src, wire, sizeof(wire)) == 0U,
+              "PROBE encode rejects subtype 3..7");
+
+        memcpy(bad, wire, sizeof(bad));
+        bad[0] = (uint8_t)((PROTO_FRAME_KEEPALIVE_PROBE <<
+                            PROTO_FRAME_TYPE_SHIFT) |
+                           (invalid_sub << PROTO_PROBE_SUBTYPE_SHIFT));
+        dst = sentinel;
+        check(!proto_decode_keepalive_probe(bad, sizeof(bad), &dst),
+              "PROBE decode rejects subtype 3..7");
+        check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+              "PROBE sentinel unchanged on invalid subtype");
+    }
+
+    /* 拒绝保留位 [1] 非零（0x02）。 */
+    memcpy(bad, wire, sizeof(bad));
+    bad[0] |= PROTO_PROBE_RSV_MASK;
+    dst = sentinel;
+    check(!proto_decode_keepalive_probe(bad, sizeof(bad), &dst),
+          "PROBE rejects reserved bit 0x02");
+    check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+          "PROBE sentinel unchanged on reserved bit");
+
+    /* 拒绝错误帧类型、短缓冲区、错误长度及 NULL。 */
+    memcpy(bad, wire, sizeof(bad));
+    bad[0] = (uint8_t)(PROTO_FRAME_CHAIN_ACK << PROTO_FRAME_TYPE_SHIFT);
+    dst = sentinel;
+    check(!proto_decode_keepalive_probe(bad, sizeof(bad), &dst),
+          "PROBE rejects wrong frame type");
+    check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+          "PROBE sentinel unchanged on wrong type");
+
+    src.subtype = PROTO_PROBE_KEEPALIVE_SYNC;
+    check(proto_encode_keepalive_probe(NULL, wire, sizeof(wire)) == 0U,
+          "PROBE encode rejects NULL frame");
+    check(proto_encode_keepalive_probe(&src, NULL, sizeof(wire)) == 0U,
+          "PROBE encode rejects NULL buf");
+    check(proto_encode_keepalive_probe(&src, wire,
+                                       PROTO_KEEPALIVE_PROBE_LEN - 1U) == 0U,
+          "PROBE encode rejects short buf");
+
+    dst = sentinel;
+    check(!proto_decode_keepalive_probe(NULL, PROTO_KEEPALIVE_PROBE_LEN, &dst),
+          "PROBE decode rejects NULL buf");
+    check(!proto_decode_keepalive_probe(wire, PROTO_KEEPALIVE_PROBE_LEN, NULL),
+          "PROBE decode rejects NULL frame");
+    check(!proto_decode_keepalive_probe(wire,
+                                        PROTO_KEEPALIVE_PROBE_LEN - 1U, &dst),
+          "PROBE decode rejects len=6");
+    check(!proto_decode_keepalive_probe(wire,
+                                        PROTO_KEEPALIVE_PROBE_LEN + 1U, &dst),
+          "PROBE decode rejects len=8");
+    check(memcmp(&dst, &sentinel, sizeof(sentinel)) == 0,
+          "PROBE sentinel unchanged on bad args");
+}
+
 int main(void)
 {
     test_crc16_ccitt();
@@ -1222,6 +1471,8 @@ int main(void)
     test_join_rsp_codec();
     test_local_schedule_math();
     test_agg_data_codec();
+    test_chain_ack_codec();
+    test_keepalive_probe_codec();
 
     printf("proto_v3_test: PASS\n");
     return EXIT_SUCCESS;

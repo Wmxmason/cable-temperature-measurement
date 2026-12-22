@@ -48,6 +48,14 @@
 #define PROTO_SCHED_VER_MASK        0x3FU                                      /* sched_ver 6 位掩码 */
 #define PROTO_AGG_FLAG_LRM_MASK     0x02U                                      /* AGG_DATA LRM 标志掩码 */
 #define PROTO_AGG_FLAG_200K_MASK    0x01U                                      /* AGG_DATA 200 kbps 预留掩码 */
+#define PROTO_CHAIN_ACK_LEN         6U                                         /* CHAIN_ACK 载荷长度（字节） */
+#define PROTO_KEEPALIVE_PROBE_LEN   7U                                         /* KEEPALIVE_PROBE 载荷长度（字节） */
+#define PROTO_FLOW_CTRL_SHIFT       3U                                         /* CHAIN_ACK flow_ctrl 左移位 */
+#define PROTO_FLOW_CTRL_MASK        0x03U                                      /* CHAIN_ACK flow_ctrl 2 位掩码 */
+#define PROTO_CHAIN_ACK_RSV_MASK    0x06U                                      /* CHAIN_ACK 保留位 [2:1] 掩码 */
+#define PROTO_PROBE_SUBTYPE_SHIFT   2U                                         /* KEEPALIVE_PROBE subtype 左移位 */
+#define PROTO_PROBE_SUBTYPE_MASK    0x07U                                      /* KEEPALIVE_PROBE subtype 3 位掩码 */
+#define PROTO_PROBE_RSV_MASK        0x02U                                      /* KEEPALIVE_PROBE 保留位 [1] 掩码 */
 
 /**
  * @brief V3.0 帧类型枚举（对应 FrameCtrl 字节 bit[7:5]）。
@@ -471,5 +479,103 @@ size_t proto_encode_agg_data(const proto_agg_data_t *frame,
 bool proto_decode_agg_data(const uint8_t *buf,
                            size_t len,
                            proto_agg_data_t *frame);
+
+/**
+ * @brief CHAIN_ACK 三态反压流控码（编码值 3 为非法）。
+ */
+typedef enum
+{
+    PROTO_FLOW_OK = 0U,                                                        /* 绿区正常：全速发送 */
+    PROTO_FLOW_WARN_PACE = 1U,                                                 /* 黄区预警：隔槽半速 */
+    PROTO_FLOW_BUSY_HOLD = 2U                                                  /* 红区拒收：清失败计数并退避 1 s */
+} proto_flow_ctrl_t;
+
+/**
+ * @brief KEEPALIVE_PROBE 帧子类型（编码值 3..7 为非法）。
+ */
+typedef enum
+{
+    PROTO_PROBE_KEEPALIVE_SYNC = 0U,                                           /* 10 s 空闲保活对时 */
+    PROTO_PROBE_LINK_PROBE = 1U,                                               /* 旁路期 10 s 恢复探测 */
+    PROTO_PROBE_SYNC_VERIFY = 2U                                               /* SYNC_LOST 解锁校时验证 */
+} proto_probe_subtype_t;
+
+/**
+ * @brief 中继链确认帧 CHAIN_ACK（6 字节 RF 载荷）。
+ */
+typedef struct
+{
+    proto_flow_ctrl_t flow_ctrl;                                               /* 三态流控码（0..2，3 非法） */
+    bool is_bypass_ack;                                                        /* 1=旁路链确认，0=常规主路确认 */
+    uint8_t echo_batch_seq;                                                    /* 回显单跳批次确认序号 */
+    uint8_t sched_ver;                                                         /* 当前排程表版本号 */
+    uint8_t sync_level;                                                        /* 发送方时钟树层级（0=汇聚根） */
+    int16_t phase_err_ticks;                                                   /* 相位误差（0.25 us/LSB） */
+} proto_chain_ack_t;
+
+/**
+ * @brief 中继链保活/探测/校时帧 KEEPALIVE_PROBE（7 字节 RF 载荷）。
+ */
+typedef struct
+{
+    proto_probe_subtype_t subtype;                                             /* 子类型（0=保活，1=探测，2=校时） */
+    bool is_reply;                                                             /* 0=请求，1=回复 */
+    uint16_t hop_dst;                                                          /* 本跳接收中继编号 */
+    uint16_t hop_src;                                                          /* 本跳发送中继编号 */
+    uint8_t probe_seq;                                                         /* 探测/保活序号 */
+    int8_t level_or_rssi;                                                      /* 请求携层级，回复携实测 RSSI(dBm) */
+} proto_keepalive_probe_t;
+
+/**
+ * @brief 编码中继链确认帧 CHAIN_ACK（6 字节）。
+ * @note 布局：[0] FrameCtrl(type=6, flow_ctrl[4:3], rsv[2:1]=0, bypass[0]),
+ *             [1] echo_batch_seq, [2] sched_ver, [3] sync_level,
+ *             [4..5] phase_err_ticks（i16 小端序）。
+ * @param frame   待编码帧指针（flow_ctrl 仅允许 0..2）。
+ * @param buf     目标缓冲区。
+ * @param max_len 目标缓冲区容量（至少 PROTO_CHAIN_ACK_LEN）。
+ * @return 成功返回 PROTO_CHAIN_ACK_LEN（6），失败返回 0。
+ */
+size_t proto_encode_chain_ack(const proto_chain_ack_t *frame,
+                              uint8_t *buf,
+                              size_t max_len);
+
+/**
+ * @brief 解码并校验中继链确认帧 CHAIN_ACK（6 字节）。
+ * @note 校验帧类型、保留位 [2:1]==0 及 flow_ctrl <= 2。
+ * @param buf   源缓冲区。
+ * @param len   源数据长度（必须等于 PROTO_CHAIN_ACK_LEN）。
+ * @param frame 输出帧指针；校验失败时不被修改。
+ * @return 校验通过且解码成功返回 true，否则返回 false。
+ */
+bool proto_decode_chain_ack(const uint8_t *buf,
+                            size_t len,
+                            proto_chain_ack_t *frame);
+
+/**
+ * @brief 编码中继链保活/探测/校时帧 KEEPALIVE_PROBE（7 字节）。
+ * @note 布局：[0] FrameCtrl(type=7, subtype[4:2], rsv[1]=0, is_reply[0]),
+ *             [1..2] hop_dst, [3..4] hop_src, [5] probe_seq,
+ *             [6] level_or_rssi（i8 二补码）。
+ * @param frame   待编码帧指针（subtype 仅允许 0..2）。
+ * @param buf     目标缓冲区。
+ * @param max_len 目标缓冲区容量（至少 PROTO_KEEPALIVE_PROBE_LEN）。
+ * @return 成功返回 PROTO_KEEPALIVE_PROBE_LEN（7），失败返回 0。
+ */
+size_t proto_encode_keepalive_probe(const proto_keepalive_probe_t *frame,
+                                    uint8_t *buf,
+                                    size_t max_len);
+
+/**
+ * @brief 解码并校验中继链保活/探测/校时帧 KEEPALIVE_PROBE（7 字节）。
+ * @note 校验帧类型、保留位 [1]==0 及 subtype <= 2。
+ * @param buf   源缓冲区。
+ * @param len   源数据长度（必须等于 PROTO_KEEPALIVE_PROBE_LEN）。
+ * @param frame 输出帧指针；校验失败时不被修改。
+ * @return 校验通过且解码成功返回 true，否则返回 false。
+ */
+bool proto_decode_keepalive_probe(const uint8_t *buf,
+                                  size_t len,
+                                  proto_keepalive_probe_t *frame);
 
 #endif                                                                         /* PROTO_V3_H */
