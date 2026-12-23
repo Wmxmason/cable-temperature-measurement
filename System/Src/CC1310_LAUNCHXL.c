@@ -558,10 +558,14 @@ const PowerCC26XX_Config PowerCC26XX_config = {
  */
 #include <ti/drivers/rf/RF.h>
 
+#ifndef CTM_RF_XOSC_ALWAYS_NEEDED
+#define CTM_RF_XOSC_ALWAYS_NEEDED 1
+#endif
+
 const RFCC26XX_HWAttrsV2 RFCC26XX_hwAttrs = {
     .hwiPriority        = ~0,       /* Lowest HWI priority */
     .swiPriority        = 0,        /* Lowest SWI priority */
-    .xoscHfAlwaysNeeded = true,     /* Keep XOSC dependency while in standby */
+    .xoscHfAlwaysNeeded = (CTM_RF_XOSC_ALWAYS_NEEDED != 0),
     .globalCallback     = NULL,     /* No board specific callback */
     .globalEventMask    = 0         /* No events subscribed to */
 };

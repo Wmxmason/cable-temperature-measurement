@@ -192,4 +192,58 @@ foreach ($uartMode in @(0, 1)) {
     }
 }
 
+foreach ($benchMode in @(0, 1, 2, 3)) {
+    $ArmBenchArgs = @(
+        "-mv7M3", "--code_state=16", "--float_support=vfplib", "-me"
+    )
+    foreach ($inc in $ArmIncludes) {
+        $ArmBenchArgs += "--include_path=$inc"
+    }
+    $ArmBenchArgs += @(
+        "--define=DeviceFamily_CC13X0",
+        "--define=CTM_BENCH_MODE=$benchMode",
+        "-g",
+        "--diag_warning=225",
+        "--diag_warning=255",
+        "--diag_wrap=off",
+        "--display_error_number",
+        "--gen_func_subsections=on",
+        "--preproc_with_compile",
+        "--obj_directory=$ArmObjDir",
+        "--cmd_file=$CompilerOpt",
+        (Join-Path $RepoRoot "Tasks\Src\main_tirtos.c")
+    )
+    $benchOut = Invoke-Checked -Label "TI armcl Variant Check (CTM_BENCH_MODE=$benchMode)" -FilePath $ArmclExe -Arguments $ArmBenchArgs
+    if ($benchOut -match "(?i)\bwarning\s*#") {
+        throw "TI armcl emitted compiler warnings for CTM_BENCH_MODE=$benchMode."
+    }
+}
+
+foreach ($xoscMode in @(0, 1)) {
+    $ArmXoscArgs = @(
+        "-mv7M3", "--code_state=16", "--float_support=vfplib", "-me"
+    )
+    foreach ($inc in $ArmIncludes) {
+        $ArmXoscArgs += "--include_path=$inc"
+    }
+    $ArmXoscArgs += @(
+        "--define=DeviceFamily_CC13X0",
+        "--define=CTM_RF_XOSC_ALWAYS_NEEDED=$xoscMode",
+        "-g",
+        "--diag_warning=225",
+        "--diag_warning=255",
+        "--diag_wrap=off",
+        "--display_error_number",
+        "--gen_func_subsections=on",
+        "--preproc_with_compile",
+        "--obj_directory=$ArmObjDir",
+        "--cmd_file=$CompilerOpt",
+        (Join-Path $RepoRoot "System\Src\CC1310_LAUNCHXL.c")
+    )
+    $xoscOut = Invoke-Checked -Label "TI armcl Variant Check (CTM_RF_XOSC_ALWAYS_NEEDED=$xoscMode)" -FilePath $ArmclExe -Arguments $ArmXoscArgs
+    if ($xoscOut -match "(?i)\bwarning\s*#") {
+        throw "TI armcl emitted compiler warnings for CTM_RF_XOSC_ALWAYS_NEEDED=$xoscMode."
+    }
+}
+
 Write-Host "ALL CHECKS PASSED."

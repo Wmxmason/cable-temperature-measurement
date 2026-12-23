@@ -46,7 +46,25 @@
 /* Example/Board Header files */
 #include "Board.h"
 
+#ifndef CTM_BENCH_MODE
+#define CTM_BENCH_MODE     0
+#endif
+
+#if (CTM_BENCH_MODE == 0)
 extern void *temperature_task(void *arg);
+#define CTM_MAIN_TASK      temperature_task
+#elif (CTM_BENCH_MODE == 1)
+extern void *rf_bench_board_a_task(void *arg);
+#define CTM_MAIN_TASK      rf_bench_board_a_task
+#elif (CTM_BENCH_MODE == 2)
+extern void *rf_bench_board_b_task(void *arg);
+#define CTM_MAIN_TASK      rf_bench_board_b_task
+#elif (CTM_BENCH_MODE == 3)
+extern void *rf_bench_standby_task(void *arg);
+#define CTM_MAIN_TASK      rf_bench_standby_task
+#else
+#error "Unsupported CTM_BENCH_MODE (expected 0, 1, 2, or 3)"
+#endif
 
 /* 为 UART 温度格式化预留 TI C 库调用栈空间。 */
 #define THREADSTACKSIZE    1536
@@ -79,7 +97,7 @@ int main(void)
         while (1) {}
     }
 
-    retc = pthread_create(&thread, &attrs, temperature_task, NULL);
+    retc = pthread_create(&thread, &attrs, CTM_MAIN_TASK, NULL);
     if (retc != 0) {
         while (1) {}
     }
