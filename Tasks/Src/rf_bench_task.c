@@ -42,8 +42,8 @@
 /* Relay listen window inside each 1000 ms superframe. */
 #define RF_BENCH_RX_WINDOW_MS           960U
 
-/* 8.00 ms preamble + 0.64 ms 32-bit sync word = 8.64 ms @ 4 MHz RAT. */
-#define RF_BENCH_BCN_SFD_OFFSET_TICKS   34560U
+/* 8.40 ms preamble + 0.64 ms 32-bit sync word = 9.04 ms @ 4 MHz RAT. */
+#define RF_BENCH_BCN_SFD_OFFSET_TICKS   36160U
 #define RF_BENCH_SF_GUARD_TICKS         80000U
 
 /* Sleep guard parameters for precise 4 MHz RAT wakeup. */
@@ -141,6 +141,8 @@ static void bench_wait_until_rat(uint32_t target_tick, bool yield_rf)
 static void bench_run_sniff_phase(UART_Handle uart, uint32_t *exp_sfd_out)
 {
     proto_area_bcn_t bcn;
+    rf_link_sniff_stats_t round_stats;
+    rf_link_sniff_stats_t total_stats;
     uint32_t exp_sfd;
     uint32_t prev_sfd;
     uint32_t target_sfd;
@@ -160,6 +162,8 @@ static void bench_run_sniff_phase(UART_Handle uart, uint32_t *exp_sfd_out)
     int log_len;
     bool prev_valid;
     bool passed;
+
+    memset(&total_stats, 0, sizeof(total_stats));
 
     /* Cold capture loop over 265 ms sniff segments until first AREA_BCN. */
     for (;;)
@@ -203,6 +207,15 @@ static void bench_run_sniff_phase(UART_Handle uart, uint32_t *exp_sfd_out)
                                   RF_LINK_SNIFF_RSSI_THR_DEFAULT,
                                   &rssi,
                                   &sfd_ts);
+        rf_link_get_last_sniff_stats(&round_stats);
+        total_stats.total_steps += round_stats.total_steps;
+        total_stats.done_ok += round_stats.done_ok;
+        total_stats.done_idle += round_stats.done_idle;
+        total_stats.done_idle_timeout += round_stats.done_idle_timeout;
+        total_stats.done_rx_timeout += round_stats.done_rx_timeout;
+        total_stats.done_ended_empty += round_stats.done_ended_empty;
+        total_stats.done_err += round_stats.done_err;
+        total_stats.last_status = round_stats.last_status;
         if (rx_len == (int)PROTO_AREA_BCN_LEN &&
             proto_decode_area_bcn(bench_rx_buf, (size_t)rx_len, &bcn))
         {
@@ -255,6 +268,20 @@ static void bench_run_sniff_phase(UART_Handle uart, uint32_t *exp_sfd_out)
                                (unsigned int)k,
                                (unsigned int)RF_BENCH_SNIFF_ROUNDS);
             bench_uart_log_formatted(uart, log_len);
+            log_len = snprintf(bench_uart_buf,
+                               sizeof(bench_uart_buf),
+                               "[DIAG] SNIFF_MISS k=%u steps=%lu idle=%lu "
+                               "ito=%lu rxto=%lu end0=%lu err=%lu "
+                               "last=0x%04X\r\n",
+                               (unsigned int)k,
+                               (unsigned long)round_stats.total_steps,
+                               (unsigned long)round_stats.done_idle,
+                               (unsigned long)round_stats.done_idle_timeout,
+                               (unsigned long)round_stats.done_rx_timeout,
+                               (unsigned long)round_stats.done_ended_empty,
+                               (unsigned long)round_stats.done_err,
+                               (unsigned int)round_stats.last_status);
+            bench_uart_log_formatted(uart, log_len);
         }
     }
 
@@ -281,6 +308,18 @@ static void bench_run_sniff_phase(UART_Handle uart, uint32_t *exp_sfd_out)
                        (unsigned long)dt_max_us,
                        (unsigned long)jitter_us,
                        passed ? "PASS" : "FAIL");
+    bench_uart_log_formatted(uart, log_len);
+    log_len = snprintf(bench_uart_buf,
+                       sizeof(bench_uart_buf),
+                       "[DIAG] H2-2_STATS steps=%lu ok=%lu idle=%lu "
+                       "ito=%lu rxto=%lu end0=%lu err=%lu\r\n",
+                       (unsigned long)total_stats.total_steps,
+                       (unsigned long)total_stats.done_ok,
+                       (unsigned long)total_stats.done_idle,
+                       (unsigned long)total_stats.done_idle_timeout,
+                       (unsigned long)total_stats.done_rx_timeout,
+                       (unsigned long)total_stats.done_ended_empty,
+                       (unsigned long)total_stats.done_err);
     bench_uart_log_formatted(uart, log_len);
 
     *exp_sfd_out = exp_sfd;

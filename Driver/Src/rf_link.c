@@ -20,17 +20,24 @@
 /* 上限 500 s 以避免 32 位乘法溢出及跨半量程（RAT 换算宏见 rf_link.h）。 */
 #define RF_LINK_MAX_TIMEOUT_MS          500000U
 /*
- * 50 kbps (20 us/sym, 32-bit sync) 长前导嗅探参数，对照 TI SDK
- * rfWakeOnRadioRx.c:358-392：
- * - CORR_PERIOD = (32 + 16) * 20 us * 4 = 3840 ticks (0.96 ms)
- * - CS_END      = (30 * 20 + 150) us * 4 = 3000 ticks (0.75 ms)
- * - RX_END      = (400 + 32 + 8) * 20 us * 4 = 35200 ticks (8.80 ms)
- * - STEP        = 7.00 ms (< 8.00 ms 前导，余量 1.00 ms > 0.75 ms)
+ * 50 kbps (20 us/sym, 32-bit sync) 长前导嗅探与 TX_ADV 补偿参数，依据
+ * TI SWCU117 §23.7.5.3.2 / §23.7.5.5 及 TI SDK rfWakeOnRadioRx.c /
+ * cmd_prop_cs.rst：
+ * - TX_ADV_STARTUP = 0.40 ms = 1600 ticks（TX 启动与 PA 爬坡补偿，配合 4 B
+ *                    nPreamBytes 确保实际空中前导 >= 8.00 ms，约 8.32 ms）
+ * - CORR_PERIOD    = (32 + 16) * 20 us * 4 = 3840 ticks (0.96 ms)
+ * - CS_END         = 0.90 ms = 3600 ticks（较 3000 ticks 增加 150 us AGC/PQT
+ *                    余量且仍小于 corrPeriod 3840 ticks；空闲信道无额外开销）
+ * - RX_END         = 10.50 ms = 42000 ticks（覆盖 ~8.32~8.64 ms 前导 +
+ *                    0.64 ms 同步字及余量）
+ * - STEP           = 5.00 ms = 20000 ticks（全相位余量 >= 3.2 ms，且高于
+ *                    TI RF 驱动 3.81 ms 步间断电阈值）
  */
+#define RF_LINK_TX_ADV_STARTUP_TICKS    1600U
 #define RF_LINK_SNIFF_CORR_PERIOD_TICKS 3840U
-#define RF_LINK_SNIFF_CS_END_TICKS      3000U
-#define RF_LINK_SNIFF_RX_END_TICKS      35200U
-#define RF_LINK_SNIFF_STEP_TICKS        28000U
+#define RF_LINK_SNIFF_CS_END_TICKS      3600U
+#define RF_LINK_SNIFF_RX_END_TICKS      42000U
+#define RF_LINK_SNIFF_STEP_TICKS        20000U
 
 typedef struct
 {
@@ -51,6 +58,7 @@ static dataQueue_t rx_data_queue;
 static rfc_propRxOutput_t rx_output;
 static rfc_CMD_PROP_TX_ADV_t tx_adv_cmd;
 static uint8_t tx_adv_buf[RF_LINK_MAX_PAYLOAD + 1U];
+static rf_link_sniff_stats_t last_sniff_stats;
 
 /* RF Core 要求接收数据项缓冲区按 4 字节对齐。 */
 #if defined(__TI_COMPILER_VERSION__)
@@ -208,6 +216,9 @@ bool rf_link_init(void)
     memset(&rx_output,
            0,
            sizeof(rx_output));
+    memset(&last_sniff_stats,
+           0,
+           sizeof(last_sniff_stats));
 
     RF_cmdPropRx.pQueue = &rx_data_queue;
     RF_cmdPropRx.pOutput = (uint8_t *)&rx_output;
@@ -438,7 +449,8 @@ bool rf_link_send_long_preamble(const uint8_t *payload,
     tx_adv_cmd.numHdrBits = 0U;
     tx_adv_cmd.pktLen = (uint16_t)((uint16_t)len + 1U);
     tx_adv_cmd.preTrigger.triggerType = TRIG_REL_START;
-    tx_adv_cmd.preTime = (uint32_t)preamble_ms * RF_LINK_RAT_TICKS_PER_MS;
+    tx_adv_cmd.preTime = ((uint32_t)preamble_ms * RF_LINK_RAT_TICKS_PER_MS) +
+                         RF_LINK_TX_ADV_STARTUP_TICKS;
     tx_adv_cmd.syncWord = RF_cmdPropTx.syncWord;
 
     tx_adv_buf[0] = len;
@@ -456,6 +468,14 @@ bool rf_link_send_long_preamble(const uint8_t *payload,
     return (tx_adv_cmd.status == PROP_DONE_OK);
 }
 
+void rf_link_get_last_sniff_stats(rf_link_sniff_stats_t *stats)
+{
+    if (stats != NULL)
+    {
+        *stats = last_sniff_stats;
+    }
+}
+
 int rf_link_rx_sniff(uint8_t *buf,
                      uint8_t max_len,
                      uint32_t window_ms,
@@ -469,6 +489,7 @@ int rf_link_rx_sniff(uint8_t *buf,
     uint32_t now;
     uint16_t status;
     rfc_dataEntryGeneral_t *entry;
+    int ret;
 
     if (rf_handle == NULL || buf == NULL || max_len == 0U ||
         window_ms == 0U || window_ms > RF_LINK_MAX_TIMEOUT_MS)
@@ -476,6 +497,9 @@ int rf_link_rx_sniff(uint8_t *buf,
         return -1;
     }
 
+    memset(&last_sniff_stats,
+           0,
+           sizeof(last_sniff_stats));
     rf_link_drain_finished_entries();
 
     memset(&RF_cmdPropRxSniff,
@@ -495,14 +519,20 @@ int rf_link_rx_sniff(uint8_t *buf,
     RF_cmdPropRxSniff.pOutput = (uint8_t *)&rx_output;
     RF_cmdPropRxSniff.maxPktLen = RF_LINK_MAX_PAYLOAD;
 
+    /*
+     * busyOp = 1：RSSI 与 PQT 双双确认前导后停止 CS 评估，避免前导转同步字
+     * 瞬态 AGC/衰落误中止（由 endTime = 10.50 ms 兜底）；numRssiIdle = 2：
+     * 依据 TI SDK cmd_prop_cs.rst，> -50 dBm 时首个 Rssi_0 可能偏差，双采样
+     * 仅增加约 68 us 空闲耗时。
+     */
     RF_cmdPropRxSniff.csConf.bEnaRssi = 1U;
     RF_cmdPropRxSniff.csConf.bEnaCorr = 1U;
     RF_cmdPropRxSniff.csConf.operation = 1U;
-    RF_cmdPropRxSniff.csConf.busyOp = 0U;
+    RF_cmdPropRxSniff.csConf.busyOp = 1U;
     RF_cmdPropRxSniff.csConf.idleOp = 1U;
     RF_cmdPropRxSniff.csConf.timeoutRes = 1U;
     RF_cmdPropRxSniff.rssiThr = rssi_thr_dbm;
-    RF_cmdPropRxSniff.numRssiIdle = 1U;
+    RF_cmdPropRxSniff.numRssiIdle = 2U;
     RF_cmdPropRxSniff.numRssiBusy = 1U;
     RF_cmdPropRxSniff.corrPeriod = RF_LINK_SNIFF_CORR_PERIOD_TICKS;
     RF_cmdPropRxSniff.corrConfig.numCorrInv = 1U;
@@ -532,12 +562,23 @@ int rf_link_rx_sniff(uint8_t *buf,
                         0U);
 
         status = RF_cmdPropRxSniff.status;
+        last_sniff_stats.total_steps++;
+        last_sniff_stats.last_status = status;
         if (status == PROP_DONE_OK)
         {
-            return rf_link_extract_rx_entry(buf,
-                                            max_len,
-                                            rssi_dbm,
-                                            rx_sfd_rat_tick);
+            ret = rf_link_extract_rx_entry(buf,
+                                           max_len,
+                                           rssi_dbm,
+                                           rx_sfd_rat_tick);
+            if (ret >= 0)
+            {
+                last_sniff_stats.done_ok++;
+            }
+            else
+            {
+                last_sniff_stats.done_err++;
+            }
+            return ret;
         }
 
         if (status == PROP_DONE_ENDED)
@@ -545,22 +586,42 @@ int rf_link_rx_sniff(uint8_t *buf,
             entry = RFQueue_getDataEntry();
             if (entry != NULL && entry->status == DATA_ENTRY_FINISHED)
             {
-                return rf_link_extract_rx_entry(buf,
-                                                max_len,
-                                                rssi_dbm,
-                                                rx_sfd_rat_tick);
+                ret = rf_link_extract_rx_entry(buf,
+                                               max_len,
+                                               rssi_dbm,
+                                               rx_sfd_rat_tick);
+                if (ret >= 0)
+                {
+                    last_sniff_stats.done_ok++;
+                }
+                else
+                {
+                    last_sniff_stats.done_err++;
+                }
+                return ret;
             }
 
+            last_sniff_stats.done_ended_empty++;
             rf_link_drain_finished_entries();
         }
-        else if (status == PROP_DONE_IDLE ||
-                 status == PROP_DONE_IDLETIMEOUT ||
-                 status == PROP_DONE_RXTIMEOUT)
+        else if (status == PROP_DONE_IDLE)
         {
+            last_sniff_stats.done_idle++;
+            rf_link_drain_finished_entries();
+        }
+        else if (status == PROP_DONE_IDLETIMEOUT)
+        {
+            last_sniff_stats.done_idle_timeout++;
+            rf_link_drain_finished_entries();
+        }
+        else if (status == PROP_DONE_RXTIMEOUT)
+        {
+            last_sniff_stats.done_rx_timeout++;
             rf_link_drain_finished_entries();
         }
         else
         {
+            last_sniff_stats.done_err++;
             rf_link_drain_finished_entries();
             return -1;
         }

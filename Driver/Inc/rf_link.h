@@ -11,6 +11,18 @@
 #define RF_LINK_MAX_PREAMBLE_MS         200U                                   /* 扩展前导时长上限（ms） */
 #define RF_LINK_SNIFF_RSSI_THR_DEFAULT  ((int8_t)(-105))                       /* 默认嗅探 RSSI 门限（dBm） */
 
+typedef struct
+{
+    uint32_t total_steps;                                                      /* 累计嗅探步进次数 */
+    uint32_t done_ok;                                                          /* 成功接收帧次数（含 ENDED 有效帧） */
+    uint32_t done_idle;                                                        /* PROP_DONE_IDLE 退出次数 */
+    uint32_t done_idle_timeout;                                                /* PROP_DONE_IDLETIMEOUT 退出次数 */
+    uint32_t done_rx_timeout;                                                  /* PROP_DONE_RXTIMEOUT 退出次数 */
+    uint32_t done_ended_empty;                                                 /* PROP_DONE_ENDED 且无有效帧次数 */
+    uint32_t done_err;                                                         /* 其他错误状态或帧提取失败次数 */
+    uint16_t last_status;                                                      /* 最后一步 RF 命令状态码 */
+} rf_link_sniff_stats_t;
+
 /**
  * @brief 初始化射频驱动并配置接收数据队列
  *
@@ -125,7 +137,8 @@ int rf_link_tx_then_rx(const uint8_t *tx_payload,
  * @brief 使用 CMD_PROP_TX_ADV 定时发送扩展长前导数据包
  *
  * 在有效载荷前自动预置 1 字节长度头（与 bVarLen = 1 接收端兼容），并重复发送
- * 前导码直到 preamble_ms（1 ~ RF_LINK_MAX_PREAMBLE_MS）到达后切入同步字。
+ * 前导码直到 preamble_ms（1 ~ RF_LINK_MAX_PREAMBLE_MS）到达后切入同步字；
+ * preTime 额外计入固定 TX 启动补偿，确保实际空中前导不短于 preamble_ms。
  *
  * @param payload     待发送有效载荷指针，不可为 NULL
  * @param len         待发送字节数，范围 1 ~ RF_LINK_MAX_PAYLOAD
@@ -139,8 +152,9 @@ bool rf_link_send_long_preamble(const uint8_t *payload,
 /**
  * @brief 在总窗口内以低占空比周期嗅探 8 ms 长前导数据包
  *
- * 以 7.0 ms 步进循环执行 CMD_PROP_RX_SNIFF（RSSI + PQT 联合载波侦听，
- * 空闲约 0.75 ms 即退回休眠），跨 32 位 RAT 回绕安全判断窗口截止时刻。
+ * 以 5.0 ms 步进循环执行 CMD_PROP_RX_SNIFF（RSSI + PQT 联合载波侦听，
+ * 空闲约 0.34 ms 即退回休眠，csEndTime = 0.90 ms），跨 32 位 RAT 回绕
+ * 安全判断窗口截止时刻。
  *
  * @param buf             接收有效载荷的输出缓冲区指针，不可为 NULL
  * @param max_len         输出缓冲区最大容量（字节），须大于 0
@@ -156,5 +170,14 @@ int rf_link_rx_sniff(uint8_t *buf,
                      int8_t rssi_thr_dbm,
                      int8_t *rssi_dbm,
                      uint32_t *rx_sfd_rat_tick);
+
+/**
+ * @brief 读取最近一次 rf_link_rx_sniff() 执行的状态统计
+ *
+ * 参数校验失败的调用不会覆盖已有统计；传入 NULL 时直接返回不做任何操作。
+ *
+ * @param stats 统计结果输出结构体指针，传入 NULL 时忽略
+ */
+void rf_link_get_last_sniff_stats(rf_link_sniff_stats_t *stats);
 
 #endif                                                                         /* RF_LINK_H */

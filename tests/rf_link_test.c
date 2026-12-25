@@ -871,7 +871,8 @@ static void test_send_long_preamble(void)
     assert(g_rf.captured_tx_adv.numHdrBits == 0U);
     assert(g_rf.captured_tx_adv.pktLen == 12U);
     assert(g_rf.captured_tx_adv.preTrigger.triggerType == TRIG_REL_START);
-    assert(g_rf.captured_tx_adv.preTime == 8U * RF_LINK_RAT_TICKS_PER_MS);
+    assert(g_rf.captured_tx_adv.preTime ==
+           (8U * RF_LINK_RAT_TICKS_PER_MS) + 1600U);
     assert(g_rf.captured_tx_adv.syncWord == 0x930B51DEU);
     assert(g_rf.captured_tx_adv_bytes[0] == 11U);
     assert(memcmp(&g_rf.captured_tx_adv_bytes[1], bcn, 11U) == 0);
@@ -882,7 +883,8 @@ static void test_send_long_preamble(void)
                                       RF_LINK_MAX_PREAMBLE_MS));
     assert(g_rf.captured_tx_adv.pktLen == (RF_LINK_MAX_PAYLOAD + 1U));
     assert(g_rf.captured_tx_adv.preTime ==
-           (uint32_t)RF_LINK_MAX_PREAMBLE_MS * RF_LINK_RAT_TICKS_PER_MS);
+           ((uint32_t)RF_LINK_MAX_PREAMBLE_MS * RF_LINK_RAT_TICKS_PER_MS) +
+           1600U);
     assert(g_rf.captured_tx_adv_bytes[0] == RF_LINK_MAX_PAYLOAD);
     assert(memcmp(&g_rf.captured_tx_adv_bytes[1],
                   full,
@@ -900,7 +902,11 @@ static void test_rx_sniff(void)
     uint32_t ts = 0U;
     uint32_t before_calls;
     uint32_t before_next;
+    rf_link_sniff_stats_t stats;
     int ret;
+
+    /* NULL pointer safety for stats getter */
+    rf_link_get_last_sniff_stats(NULL);
 
     /* Invalid parameter boundaries rejected without calling RF_runCmd */
     before_calls = g_rf.run_cmd_calls;
@@ -939,7 +945,7 @@ static void test_rx_sniff(void)
     g_rf.sniff_statuses[1] = PROP_DONE_IDLETIMEOUT;
     g_rf.sniff_dt_ticks[1] = 3000U;
     g_rf.sniff_statuses[2] = PROP_DONE_RXTIMEOUT;
-    g_rf.sniff_dt_ticks[2] = 35200U;
+    g_rf.sniff_dt_ticks[2] = 42000U;
     g_rf.sniff_statuses[3] = PROP_DONE_ENDED;
     g_rf.sniff_dt_ticks[3] = 3000U;
     g_rf.sniff_statuses[4] = PROP_DONE_OK;
@@ -964,10 +970,39 @@ static void test_rx_sniff(void)
     assert(ts == 0x13572468U);
     assert(g_rf.captured_sniff_count == 5U);
     assert(g_rf.captured_sniff_starts[0] == 100000U);
-    assert(g_rf.captured_sniff_starts[1] == 128000U);
-    assert(g_rf.captured_sniff_starts[2] == 156000U);
-    assert(g_rf.captured_sniff_starts[3] == 191200U);
-    assert(g_rf.captured_sniff_starts[4] == 219200U);
+    assert(g_rf.captured_sniff_starts[1] == 120000U);
+    assert(g_rf.captured_sniff_starts[2] == 140000U);
+    assert(g_rf.captured_sniff_starts[3] == 182000U);
+    assert(g_rf.captured_sniff_starts[4] == 202000U);
+
+    memset(&stats, 0xFF, sizeof(stats));
+    rf_link_get_last_sniff_stats(&stats);
+    assert(stats.total_steps == 5U);
+    assert(stats.done_ok == 1U);
+    assert(stats.done_idle == 1U);
+    assert(stats.done_idle_timeout == 1U);
+    assert(stats.done_rx_timeout == 1U);
+    assert(stats.done_ended_empty == 1U);
+    assert(stats.done_err == 0U);
+    assert(stats.last_status == PROP_DONE_OK);
+
+    /* Invalid-parameter call must not corrupt previous valid stats */
+    assert(rf_link_rx_sniff(NULL,
+                            16U,
+                            50U,
+                            RF_LINK_SNIFF_RSSI_THR_DEFAULT,
+                            &rssi,
+                            &ts) == -1);
+    memset(&stats, 0xFF, sizeof(stats));
+    rf_link_get_last_sniff_stats(&stats);
+    assert(stats.total_steps == 5U);
+    assert(stats.done_ok == 1U);
+    assert(stats.done_idle == 1U);
+    assert(stats.done_idle_timeout == 1U);
+    assert(stats.done_rx_timeout == 1U);
+    assert(stats.done_ended_empty == 1U);
+    assert(stats.done_err == 0U);
+    assert(stats.last_status == PROP_DONE_OK);
 
     /* Exact register config checks */
     assert(g_rf.captured_sniff.commandNo == CMD_PROP_RX_SNIFF);
@@ -984,21 +1019,21 @@ static void test_rx_sniff(void)
     assert(g_rf.captured_sniff.csConf.bEnaRssi == 1U);
     assert(g_rf.captured_sniff.csConf.bEnaCorr == 1U);
     assert(g_rf.captured_sniff.csConf.operation == 1U);
-    assert(g_rf.captured_sniff.csConf.busyOp == 0U);
+    assert(g_rf.captured_sniff.csConf.busyOp == 1U);
     assert(g_rf.captured_sniff.csConf.idleOp == 1U);
     assert(g_rf.captured_sniff.csConf.timeoutRes == 1U);
     assert(g_rf.captured_sniff.rssiThr == RF_LINK_SNIFF_RSSI_THR_DEFAULT);
-    assert(g_rf.captured_sniff.numRssiIdle == 1U);
+    assert(g_rf.captured_sniff.numRssiIdle == 2U);
     assert(g_rf.captured_sniff.numRssiBusy == 1U);
     assert(g_rf.captured_sniff.corrPeriod == 3840U);
     assert(g_rf.captured_sniff.corrConfig.numCorrInv == 1U);
     assert(g_rf.captured_sniff.corrConfig.numCorrBusy == 1U);
     assert(g_rf.captured_sniff.csEndTrigger.triggerType == TRIG_REL_START);
     assert(g_rf.captured_sniff.csEndTrigger.pastTrig == 0U);
-    assert(g_rf.captured_sniff.csEndTime == 3000U);
+    assert(g_rf.captured_sniff.csEndTime == 3600U);
     assert(g_rf.captured_sniff.endTrigger.triggerType == TRIG_REL_START);
     assert(g_rf.captured_sniff.endTrigger.pastTrig == 0U);
-    assert(g_rf.captured_sniff.endTime == 35200U);
+    assert(g_rf.captured_sniff.endTime == 42000U);
     assert(g_rf.captured_sniff.startTrigger.triggerType == TRIG_ABSTIME);
     assert(g_rf.captured_sniff.startTrigger.pastTrig == 1U);
 
@@ -1022,12 +1057,24 @@ static void test_rx_sniff(void)
     assert(ts == 0xAABBCCDD);
     assert(g_rf.captured_sniff.rssiThr == -111);
 
+    /* Valid call resets all counters; ENDED with packet counts as done_ok */
+    memset(&stats, 0xFF, sizeof(stats));
+    rf_link_get_last_sniff_stats(&stats);
+    assert(stats.total_steps == 1U);
+    assert(stats.done_ok == 1U);
+    assert(stats.done_idle == 0U);
+    assert(stats.done_idle_timeout == 0U);
+    assert(stats.done_rx_timeout == 0U);
+    assert(stats.done_ended_empty == 0U);
+    assert(stats.done_err == 0U);
+    assert(stats.last_status == PROP_DONE_ENDED);
+
     /* 32-bit RAT wraparound timeout across 0xFFFFFFFF -> 0 */
     mock_reset_sniff_script();
     g_rf.inject_rx_on_run = false;
     g_rf.mock_rat_time = 0xFFFE0000U;
     g_rf.next_cmd_status = PROP_DONE_IDLE;
-    g_rf.sniff_default_dt = 28000U;
+    g_rf.sniff_default_dt = 20000U;
     ret = rf_link_rx_sniff(rx_buf,
                            16U,
                            265U,
@@ -1035,7 +1082,7 @@ static void test_rx_sniff(void)
                            &rssi,
                            &ts);
     assert(ret == 0);
-    assert(g_rf.captured_sniff_count == 38U);
+    assert(g_rf.captured_sniff_count == 53U);
 
     /* Frozen clock (dt = 0) terminates in finite steps via next_start */
     mock_reset_sniff_script();
@@ -1049,7 +1096,7 @@ static void test_rx_sniff(void)
                            &rssi,
                            &ts);
     assert(ret == 0);
-    assert(g_rf.captured_sniff_count == 3U);
+    assert(g_rf.captured_sniff_count == 5U);
 
     /* Hardware error drains finished entry and returns -1 */
     mock_reset_sniff_script();
@@ -1067,6 +1114,16 @@ static void test_rx_sniff(void)
                            &ts);
     assert(ret == -1);
     assert(g_q.next_entry_calls == before_next + 1U);
+    memset(&stats, 0xFF, sizeof(stats));
+    rf_link_get_last_sniff_stats(&stats);
+    assert(stats.total_steps == 1U);
+    assert(stats.done_ok == 0U);
+    assert(stats.done_idle == 0U);
+    assert(stats.done_idle_timeout == 0U);
+    assert(stats.done_rx_timeout == 0U);
+    assert(stats.done_ended_empty == 0U);
+    assert(stats.done_err == 1U);
+    assert(stats.last_status == PROP_ERROR_RXOVF);
 
     /* Hit frame larger than max_len returns -1 and frees entry */
     mock_reset_sniff_script();
@@ -1085,6 +1142,45 @@ static void test_rx_sniff(void)
     assert(ret == -1);
     assert(g_q.next_entry_calls == before_next + 1U);
     assert(rx_buf[0] == 0xCC);
+    memset(&stats, 0xFF, sizeof(stats));
+    rf_link_get_last_sniff_stats(&stats);
+    assert(stats.total_steps == 1U);
+    assert(stats.done_ok == 0U);
+    assert(stats.done_idle == 0U);
+    assert(stats.done_idle_timeout == 0U);
+    assert(stats.done_rx_timeout == 0U);
+    assert(stats.done_ended_empty == 0U);
+    assert(stats.done_err == 1U);
+    assert(stats.last_status == PROP_DONE_OK);
+
+    /* PROP_DONE_ENDED with oversized frame returns -1, counts done_err */
+    mock_reset_sniff_script();
+    memset(rx_buf, 0xDD, sizeof(rx_buf));
+    g_rf.inject_rx_on_run = true;
+    g_rf.inject_entry_status = DATA_ENTRY_FINISHED;
+    g_rf.inject_pkt_len = 10U;
+    g_rf.sniff_inject_at = 0;
+    g_rf.next_cmd_status = PROP_DONE_ENDED;
+    before_next = g_q.next_entry_calls;
+    ret = rf_link_rx_sniff(rx_buf,
+                           9U,
+                           50U,
+                           RF_LINK_SNIFF_RSSI_THR_DEFAULT,
+                           &rssi,
+                           &ts);
+    assert(ret == -1);
+    assert(g_q.next_entry_calls == before_next + 1U);
+    assert(rx_buf[0] == 0xDD);
+    memset(&stats, 0xFF, sizeof(stats));
+    rf_link_get_last_sniff_stats(&stats);
+    assert(stats.total_steps == 1U);
+    assert(stats.done_ok == 0U);
+    assert(stats.done_idle == 0U);
+    assert(stats.done_idle_timeout == 0U);
+    assert(stats.done_rx_timeout == 0U);
+    assert(stats.done_ended_empty == 0U);
+    assert(stats.done_err == 1U);
+    assert(stats.last_status == PROP_DONE_ENDED);
 }
 
 int main(void)
