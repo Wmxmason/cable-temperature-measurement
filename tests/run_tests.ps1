@@ -114,6 +114,20 @@ $RfLinkExe = Join-Path $HostBinDir "ctm_rf_link_test.exe"
 ))
 [void](Invoke-Checked -Label "Run rf_link_test" -FilePath $RfLinkExe -Arguments @())
 
+$NvStoreExe = Join-Path $HostBinDir "ctm_nv_store_test.exe"
+[void](Invoke-Checked -Label "Build nv_store_test" -FilePath $GccExe -Arguments (
+    $GccCommonFlags + @(
+        "-I", (Join-Path $RepoRoot "tests\stubs"),
+        "-I", (Join-Path $RepoRoot "Driver\Inc"),
+        "-I", (Join-Path $RepoRoot "Core\Inc"),
+        (Join-Path $RepoRoot "tests\nv_store_test.c"),
+        (Join-Path $RepoRoot "Driver\Src\nv_store.c"),
+        (Join-Path $RepoRoot "Core\Src\proto_v3.c"),
+        "-o", $NvStoreExe
+    )
+))
+[void](Invoke-Checked -Label "Run nv_store_test" -FilePath $NvStoreExe -Arguments @())
+
 # 3. TI armcl 18.12.5.LTS Cortex-M3 cross-compile check (zero warnings)
 $ArmSources = @()
 foreach ($dir in @("Core\Src", "Driver\Src", "Tasks\Src", "Middlewares\Proto\Src", "Middlewares\Relay\Src")) {
