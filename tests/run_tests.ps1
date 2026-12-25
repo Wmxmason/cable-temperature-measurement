@@ -234,6 +234,60 @@ foreach ($uartMode in @(0, 1)) {
     }
 }
 
+foreach ($appMode in @(0, 1)) {
+    $ArmAppArgs = @(
+        "-mv7M3", "--code_state=16", "--float_support=vfplib", "-me"
+    )
+    foreach ($inc in $ArmIncludes) {
+        $ArmAppArgs += "--include_path=$inc"
+    }
+    $ArmAppArgs += @(
+        "--define=DeviceFamily_CC13X0",
+        "--define=CTM_APP_MODE=$appMode",
+        "-g",
+        "--diag_warning=225",
+        "--diag_warning=255",
+        "--diag_wrap=off",
+        "--display_error_number",
+        "--gen_func_subsections=on",
+        "--preproc_with_compile",
+        "--obj_directory=$ArmObjDir",
+        "--cmd_file=$CompilerOpt",
+        (Join-Path $RepoRoot "Tasks\Src\main_tirtos.c")
+    )
+    $appOut = Invoke-Checked -Label "TI armcl Variant Check (CTM_APP_MODE=$appMode)" -FilePath $ArmclExe -Arguments $ArmAppArgs
+    if ($appOut -match "(?i)\bwarning\s*#") {
+        throw "TI armcl emitted compiler warnings for CTM_APP_MODE=$appMode."
+    }
+}
+
+foreach ($dropN in @(0, 3)) {
+    $ArmRelayArgs = @(
+        "-mv7M3", "--code_state=16", "--float_support=vfplib", "-me"
+    )
+    foreach ($inc in $ArmIncludes) {
+        $ArmRelayArgs += "--include_path=$inc"
+    }
+    $ArmRelayArgs += @(
+        "--define=DeviceFamily_CC13X0",
+        "--define=CTM_H3_RELAY_DROP_L1_EVERY_N=$dropN",
+        "-g",
+        "--diag_warning=225",
+        "--diag_warning=255",
+        "--diag_wrap=off",
+        "--display_error_number",
+        "--gen_func_subsections=on",
+        "--preproc_with_compile",
+        "--obj_directory=$ArmObjDir",
+        "--cmd_file=$CompilerOpt",
+        (Join-Path $RepoRoot "Tasks\Src\h3_relay_stub_task.c")
+    )
+    $relayOut = Invoke-Checked -Label "TI armcl Variant Check (h3_relay_stub_task.c DROP_L1_EVERY_N=$dropN)" -FilePath $ArmclExe -Arguments $ArmRelayArgs
+    if ($relayOut -match "(?i)\bwarning\s*#") {
+        throw "TI armcl emitted compiler warnings for h3_relay_stub_task.c DROP_L1_EVERY_N=$dropN."
+    }
+}
+
 foreach ($benchMode in @(0, 1, 2, 3)) {
     $ArmBenchArgs = @(
         "-mv7M3", "--code_state=16", "--float_support=vfplib", "-me"

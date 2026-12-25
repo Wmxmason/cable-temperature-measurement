@@ -25,7 +25,6 @@
  * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
  * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS;
  * OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
-
  * WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR
  * OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE,
  * EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
@@ -33,76 +32,95 @@
 
 /*
  *  ======== main_tirtos.c ========
+ *  静态零堆 TI-RTOS 任务启动入口（Task_construct + 8 字节对齐静态栈）。
  */
-#include <stdint.h>
 #include <stddef.h>
+#include <stdint.h>
 
-/* POSIX Header files */
-#include <pthread.h>
-
-/* RTOS header files */
+#include <xdc/std.h>
 #include <ti/sysbios/BIOS.h>
+#include <ti/sysbios/knl/Task.h>
 
-/* Example/Board Header files */
 #include "Board.h"
 
-#ifndef CTM_BENCH_MODE
-#define CTM_BENCH_MODE     0
+/*
+ * 应用模式选择（向后兼容仅定义 CTM_BENCH_MODE 的旧构建脚本）：
+ * 0 = 传感器生产任务，1 = H3 最小区域中继桩，2 = 旧版台架任务。
+ */
+#ifndef CTM_APP_MODE
+#ifdef CTM_BENCH_MODE
+#define CTM_APP_MODE            2
+#else
+#define CTM_APP_MODE            0
+#endif
 #endif
 
+#if (CTM_APP_MODE == 0)
+#include "sensor_task.h"
+#elif (CTM_APP_MODE == 1)
+#include "h3_relay_stub_task.h"
+#elif (CTM_APP_MODE == 2)
+#ifndef CTM_BENCH_MODE
+#define CTM_BENCH_MODE          0
+#endif
 #if (CTM_BENCH_MODE == 0)
 extern void *temperature_task(void *arg);
-#define CTM_MAIN_TASK      temperature_task
+#define CTM_LEGACY_TASK         temperature_task
 #elif (CTM_BENCH_MODE == 1)
 extern void *rf_bench_board_a_task(void *arg);
-#define CTM_MAIN_TASK      rf_bench_board_a_task
+#define CTM_LEGACY_TASK         rf_bench_board_a_task
 #elif (CTM_BENCH_MODE == 2)
 extern void *rf_bench_board_b_task(void *arg);
-#define CTM_MAIN_TASK      rf_bench_board_b_task
+#define CTM_LEGACY_TASK         rf_bench_board_b_task
 #elif (CTM_BENCH_MODE == 3)
 extern void *rf_bench_standby_task(void *arg);
-#define CTM_MAIN_TASK      rf_bench_standby_task
+#define CTM_LEGACY_TASK         rf_bench_standby_task
 #else
 #error "Unsupported CTM_BENCH_MODE (expected 0, 1, 2, or 3)"
 #endif
+#else
+#error "Unsupported CTM_APP_MODE (expected 0, 1, or 2)"
+#endif
 
-/* 为 UART 温度格式化预留 TI C 库调用栈空间。 */
-#define THREADSTACKSIZE    1536
+#define CTM_MAIN_TASK_STACK_SIZE 2048U                                         /* 静态主任务栈（字节） */
+
+static Task_Struct s_main_task_struct;
+static uint64_t s_main_task_stack[CTM_MAIN_TASK_STACK_SIZE / sizeof(uint64_t)];
+
+static Void main_task_trampoline(UArg arg0, UArg arg1)
+{
+    (void)arg0;
+    (void)arg1;
+
+#if (CTM_APP_MODE == 0)
+    sensor_task_run();
+#elif (CTM_APP_MODE == 1)
+    h3_relay_stub_task_run();
+#else
+    (void)CTM_LEGACY_TASK(NULL);
+#endif
+}
 
 /*
  *  ======== main ========
  */
 int main(void)
 {
-    pthread_t           thread;
-    pthread_attr_t      attrs;
-    struct sched_param  priParam;
-    int                 retc;
+    Task_Params task_params;
 
-    /* Call driver init functions */
     Board_init();
 
-    /* Initialize the attributes structure with default values */
-    retc = pthread_attr_init(&attrs);
-    if (retc != 0) {
-        while (1) {}
-    }
+    Task_Params_init(&task_params);
+    task_params.stack = s_main_task_stack;
+    task_params.stackSize = sizeof(s_main_task_stack);
+    task_params.priority = 1;
 
-    /* Set priority, detach state, and stack size attributes */
-    priParam.sched_priority = 1;
-    retc = pthread_attr_setschedparam(&attrs, &priParam);
-    retc |= pthread_attr_setdetachstate(&attrs, PTHREAD_CREATE_DETACHED);
-    retc |= pthread_attr_setstacksize(&attrs, THREADSTACKSIZE);
-    if (retc != 0) {
-        while (1) {}
-    }
-
-    retc = pthread_create(&thread, &attrs, CTM_MAIN_TASK, NULL);
-    if (retc != 0) {
-        while (1) {}
-    }
+    Task_construct(&s_main_task_struct,
+                   main_task_trampoline,
+                   &task_params,
+                   NULL);
 
     BIOS_start();
 
-    return (0);
+    return 0;
 }
