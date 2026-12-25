@@ -79,6 +79,7 @@ void sensor_fsm_config_init(sensor_fsm_config_t *cfg, uint16_t sensor_id)
 
     cfg->sensor_id = sensor_id;
     cfg->vin_min_uv = SENSOR_VIN_MIN_UV_DEFAULT;
+    cfg->steady_min_uv = SENSOR_STEADY_MIN_UV;
     cfg->sniff_window_ms = SENSOR_SNIFF_WIN_QUARTER_MS;
     cfg->max_missed_rounds = SENSOR_MAX_MISSED_ROUNDS;
 }
@@ -99,6 +100,11 @@ bool sensor_fsm_init(sensor_fsm_t *fsm,
     }
 
     if (cfg->max_missed_rounds < 1U)
+    {
+        return false;
+    }
+
+    if (cfg->steady_min_uv > cfg->vin_min_uv)
     {
         return false;
     }
@@ -401,7 +407,7 @@ bool sensor_fsm_step(sensor_fsm_t *fsm,
         }
 
         /* 稳态欠压保护：跳过本轮发送但保留配对绑定与超帧相位节拍。 */
-        if (supply_uv < SENSOR_STEADY_MIN_UV)
+        if (supply_uv < fsm->cfg.steady_min_uv)
         {
             /* 本轮已发射过 L1 或已有缓存采样时必须递增 seq12 防去重丢包。 */
             if ((fsm->state == SENSOR_FSM_RETRY_L2) || fsm->has_cached_sample)

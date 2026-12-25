@@ -25,8 +25,12 @@ static void test_init_and_restore_validation(void)
 
     sensor_fsm_config_init(NULL, 0x1001U);
     sensor_fsm_config_init(&cfg, 0x1001U);
+    check(SENSOR_L0_BCN_SFD_OFFSET_TICKS == 36160U,
+          "L0 beacon SFD offset is 36160 ticks (+9.04 ms)");
     check(cfg.sensor_id == 0x1001U, "config_init sensor_id");
     check(cfg.vin_min_uv == SENSOR_VIN_MIN_UV_DEFAULT, "config_init vin_min");
+    check(cfg.steady_min_uv == SENSOR_STEADY_MIN_UV,
+          "config_init steady_min_uv");
     check(cfg.sniff_window_ms == SENSOR_SNIFF_WIN_QUARTER_MS,
           "config_init sniff window");
     check(cfg.max_missed_rounds == SENSOR_MAX_MISSED_ROUNDS,
@@ -43,6 +47,11 @@ static void test_init_and_restore_validation(void)
     check(!sensor_fsm_init(&fsm, &cfg, 0U), "init rejects max_missed=0");
 
     cfg.max_missed_rounds = SENSOR_MAX_MISSED_ROUNDS;
+    cfg.steady_min_uv = cfg.vin_min_uv + 1U;
+    check(!sensor_fsm_init(&fsm, &cfg, 0U),
+          "init rejects steady_min_uv > vin_min_uv");
+
+    cfg.steady_min_uv = SENSOR_STEADY_MIN_UV;
     check(sensor_fsm_init(&fsm, &cfg, 5000U), "init succeeds");
     check(sensor_fsm_get_state(&fsm) == SENSOR_FSM_CHARGE_WAIT,
           "init starts in CHARGE_WAIT");
@@ -1272,6 +1281,67 @@ static void test_regression_restore_and_missing_sample(void)
     check(act.tx_len == 0U, "reg miss_s l2 emits no empty frame");
 }
 
+static void test_regression_option_a_vdds_thresholds(void)
+{
+    sensor_fsm_config_t cfg;
+    sensor_fsm_t fsm;
+    sensor_fsm_action_t act;
+    sensor_binding_t binding;
+    proto_s_ack_t ack;
+    uint32_t now = 1000000U;
+    uint32_t prev_wake;
+
+    sensor_fsm_config_init(&cfg, 0x7001U);
+    cfg.vin_min_uv = 3000000U;
+    cfg.steady_min_uv = 2850000U;
+    check(sensor_fsm_init(&fsm, &cfg, now), "optA init");
+
+    /* 2.999999 V 必须停留在 CHARGE_WAIT 休眠等待。 */
+    check(sensor_fsm_step(&fsm, now, 2999999U, &act), "optA 2.999999 V step");
+    check(act.type == SENSOR_ACT_SLEEP, "optA 2.999999 V sleeps");
+    check(sensor_fsm_get_state(&fsm) == SENSOR_FSM_CHARGE_WAIT,
+          "optA 2.999999 V stays in CHARGE_WAIT");
+
+    /* 到达 3.000000 V 准入门限后进入 SCAN_BCN。 */
+    now = act.wake_rat_tick;
+    check(sensor_fsm_step(&fsm, now, 3000000U, &act), "optA 3.000000 V step");
+    check(act.type == SENSOR_ACT_SNIFF_BCN, "optA 3.000000 V sniffs");
+    check(sensor_fsm_get_state(&fsm) == SENSOR_FSM_SCAN_BCN,
+          "optA 3.000000 V enters SCAN_BCN");
+
+    /* 稳态 2.850000 V 允许继续 L1 采样发送。 */
+    (void)memset(&binding, 0, sizeof(binding));
+    binding.area_id = 1U;
+    binding.slot_id = 2U;
+    binding.sf_nom = proto_local_sf_nom(1U, 2U);
+    binding.local_ch = proto_local_channel(1U);
+    binding.valid = true;
+    check(sensor_fsm_restore_binding(&fsm, &binding, now), "optA restore");
+
+    check(sensor_fsm_step(&fsm, now, 2850000U, &act), "optA 2.850000 V step");
+    check(act.type == SENSOR_ACT_SAMPLE_AND_TX_DATA,
+          "optA 2.850000 V sustains STEADY_L1 TX");
+    check(sensor_fsm_get_state(&fsm) == SENSOR_FSM_STEADY_L1,
+          "optA stays STEADY_L1 at 2.850000 V");
+
+    (void)memset(&ack, 0, sizeof(ack));
+    ack.slot_id = 2U;
+    ack.echo_seq_low = (uint8_t)(fsm.seq12 & 0xFFU);
+    ack.phase_err_ticks = 0;
+    check(sensor_fsm_on_s_ack(&fsm, &ack, now + 4000U), "optA ack");
+
+    /* 2.849999 V 触发稳态欠压保护：跳过发送但保留绑定与 30 s 节拍。 */
+    prev_wake = fsm.next_wake_tick;
+    now = prev_wake;
+    check(sensor_fsm_step(&fsm, now, 2849999U, &act), "optA 2.849999 V step");
+    check(act.type == SENSOR_ACT_SLEEP, "optA 2.849999 V skips TX");
+    check(fsm.binding.valid, "optA 2.849999 V preserves binding");
+    check(sensor_fsm_get_state(&fsm) == SENSOR_FSM_STEADY_L1,
+          "optA 2.849999 V stays STEADY_L1");
+    check(TIME_ELAPSED(act.wake_rat_tick, prev_wake) == SENSOR_CYCLE_TICKS,
+          "optA 2.849999 V preserves 30 s cadence");
+}
+
 int main(void)
 {
     test_init_and_restore_validation();
@@ -1288,6 +1358,7 @@ int main(void)
     test_regression_retry_l2_brownout_seq12();
     test_regression_boundary_straddling_beacon();
     test_regression_restore_and_missing_sample();
+    test_regression_option_a_vdds_thresholds();
 
     printf("sensor_fsm_test: PASS\n");
     return EXIT_SUCCESS;

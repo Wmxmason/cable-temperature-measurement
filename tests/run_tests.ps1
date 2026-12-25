@@ -143,6 +143,7 @@ $ArmIncludes = @(
     (Join-Path $RepoRoot "Bsp\Inc"),
     (Join-Path $RepoRoot "Driver\Inc"),
     (Join-Path $RepoRoot "System\Inc"),
+    (Join-Path $RepoRoot "Tasks\Inc"),
     (Join-Path $SdkRoot "source"),
     (Join-Path $SdkRoot "source\ti\posix\ccs"),
     "C:\ti\ti-cgt-arm_18.12.5.LTS\include"
@@ -203,6 +204,33 @@ foreach ($uartMode in @(0, 1)) {
     $variantOut = Invoke-Checked -Label "TI armcl Variant Check (CTM_ENABLE_UART_LOG=$uartMode)" -FilePath $ArmclExe -Arguments $ArmVariantArgs
     if ($variantOut -match "(?i)\bwarning\s*#") {
         throw "TI armcl emitted compiler warnings for CTM_ENABLE_UART_LOG=$uartMode."
+    }
+}
+
+foreach ($uartMode in @(0, 1)) {
+    $ArmSensorArgs = @(
+        "-mv7M3", "--code_state=16", "--float_support=vfplib", "-me"
+    )
+    foreach ($inc in $ArmIncludes) {
+        $ArmSensorArgs += "--include_path=$inc"
+    }
+    $ArmSensorArgs += @(
+        "--define=DeviceFamily_CC13X0",
+        "--define=CTM_ENABLE_UART_LOG=$uartMode",
+        "-g",
+        "--diag_warning=225",
+        "--diag_warning=255",
+        "--diag_wrap=off",
+        "--display_error_number",
+        "--gen_func_subsections=on",
+        "--preproc_with_compile",
+        "--obj_directory=$ArmObjDir",
+        "--cmd_file=$CompilerOpt",
+        (Join-Path $RepoRoot "Tasks\Src\sensor_task.c")
+    )
+    $sensorOut = Invoke-Checked -Label "TI armcl Variant Check (sensor_task.c CTM_ENABLE_UART_LOG=$uartMode)" -FilePath $ArmclExe -Arguments $ArmSensorArgs
+    if ($sensorOut -match "(?i)\bwarning\s*#") {
+        throw "TI armcl emitted compiler warnings for sensor_task.c CTM_ENABLE_UART_LOG=$uartMode."
     }
 }
 

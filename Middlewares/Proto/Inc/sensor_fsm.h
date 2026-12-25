@@ -25,7 +25,7 @@
 #define SENSOR_RECHARGE_SLEEP_TICKS   40000000U                                /* 分段间补能休眠（10 s） */
 #define SENSOR_MAX_MISSED_ROUNDS      3U                                       /* 连续失联重入网阈值（3 轮） */
 #define SENSOR_TX_BUF_MAX             16U                                      /* 发送帧缓冲上限（字节） */
-#define SENSOR_L0_BCN_SFD_OFFSET_TICKS 34560U                                  /* L0 信标 SFD 偏移（+8.64 ms） */
+#define SENSOR_L0_BCN_SFD_OFFSET_TICKS 36160U                                  /* L0 信标 SFD 偏移（+9.04 ms） */
 #define SENSOR_L2_RX_WINDOW_MS         12U                                     /* 同槽监听窗（JOIN_RSP/S_ACK） */
 #define SENSOR_JOIN_MAX_ATTEMPTS       3U                                      /* 放弃前最大 L2 入网尝试次数 */
 #define SENSOR_STEADY_MIN_UV           3200000U                                /* 稳态 L1/L2 发送欠压门限（3.2 V） */
@@ -76,6 +76,7 @@ typedef struct
 {
     uint16_t sensor_id;                                                        /* 传感器自身节点编号 */
     uint32_t vin_min_uv;                                                       /* 冷启动 RF 准入电压（uV） */
+    uint32_t steady_min_uv;                                                    /* 稳态 L1/L2 欠压门限（uV） */
     uint16_t sniff_window_ms;                                                  /* 分段嗅探窗宽（250 或 500 ms） */
     uint8_t max_missed_rounds;                                                 /* 连续失联触发重扫轮数（>=1） */
 } sensor_fsm_config_t;
