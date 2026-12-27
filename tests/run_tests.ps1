@@ -155,6 +155,19 @@ $AggQueueArbiterExe = Join-Path $HostBinDir "ctm_agg_queue_arbiter_test.exe"
 ))
 [void](Invoke-Checked -Label "Run agg_queue_arbiter_test" -FilePath $AggQueueArbiterExe -Arguments @())
 
+$SyncRatRtcExe = Join-Path $HostBinDir "ctm_sync_rat_rtc_test.exe"
+[void](Invoke-Checked -Label "Build sync_rat_rtc_test" -FilePath $GccExe -Arguments (
+    $GccCommonFlags + @(
+        "-I", (Join-Path $RepoRoot "Core\Inc"),
+        "-I", (Join-Path $RepoRoot "Middlewares\Relay\Inc"),
+        (Join-Path $RepoRoot "tests\sync_rat_rtc_test.c"),
+        (Join-Path $RepoRoot "Middlewares\Relay\Src\sync_rat_rtc.c"),
+        (Join-Path $RepoRoot "Core\Src\proto_v3.c"),
+        "-lm", "-o", $SyncRatRtcExe
+    )
+))
+[void](Invoke-Checked -Label "Run sync_rat_rtc_test" -FilePath $SyncRatRtcExe -Arguments @())
+
 # 3. TI armcl 18.12.5.LTS Cortex-M3 cross-compile check (zero warnings)
 $ArmSources = @()
 foreach ($dir in @("Core\Src", "Driver\Src", "Tasks\Src", "Middlewares\Proto\Src", "Middlewares\Relay\Src")) {
