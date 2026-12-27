@@ -30,7 +30,7 @@
 #define SENSOR_JOIN_MAX_ATTEMPTS       3U                                      /* 放弃前最大 L2 入网尝试次数 */
 #define SENSOR_STEADY_MIN_UV           3200000U                                /* 稳态 L1/L2 发送欠压门限（3.2 V） */
 #define SENSOR_DRIFT_UPDATE_MAX_ERR    16000                                   /* 频偏更新最大相偏（4.00 ms） */
-#define SENSOR_DRIFT_CLAMP_TICKS       12000                                   /* 频偏限幅（+-100 ppm / 30 s） */
+#define SENSOR_DRIFT_CLAMP_TICKS       24000                                   /* 频偏限幅（+-200 ppm / 30 s） */
 #define SENSOR_SNIFF_OVERLAP_MS        15U                                     /* 分段嗅探边界重叠（>10.88 ms） */
 #define SENSOR_BCN_MAX_AGE_MS          180000U                                 /* 候选信标最大有效期（180 s） */
 
@@ -130,6 +130,7 @@ typedef struct
     bool has_cached_sample;                                                    /* 缓存测量值有效标志 */
     bool recharge_pending;                                                     /* 分段间补能休眠待执行标志 */
     bool rejoin_pending;                                                       /* 待发送重入网标志（is_rejoin） */
+    bool phase_locked;                                                         /* 相位已锁定且允许积分更新标志 */
     uint32_t best_bcn_age_ms;                                                  /* 候选信标累计年龄（ms，饱和） */
     uint32_t best_bcn_last_tick;                                               /* 上次更新信标年龄的 RAT 时刻 */
     uint32_t next_wake_tick;                                                   /* 下一次计划唤醒 RAT 时刻 */

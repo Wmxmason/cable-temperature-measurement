@@ -42,7 +42,8 @@
 #define SENSOR_SLEEP_MAX_MS              35000U                                /* 单次粗休眠上限（35 s） */
 #define SENSOR_FINAL_ALIGN_MAX_SPINS     20000U                                /* 末段精对齐自旋上限 */
 #define SENSOR_SNIFF_MAX_PACKETS         4U                                    /* 单窗口内最多过滤帧数 */
-#define SENSOR_RESTORE_GUARD_TICKS       16000U                                /* 恢复同超帧余量（4.0 ms） */
+#define SENSOR_RESTORE_GUARD_TICKS       56000U                                /* 恢复同超帧余量（14.0 ms） */
+#define SENSOR_PRE_SAMPLE_LEAD_TICKS     28000U                                /* 稳态发射前预采样提前量（7.0 ms） */
 #define SENSOR_INIT_RETRY_SLEEP_MS       10000U                                /* 外设初始化失败退避（10 s） */
 #define SENSOR_UART_BUF_SIZE             160U                                  /* 调试日志静态行缓冲字节数 */
 
@@ -51,6 +52,14 @@ static sensor_fsm_t s_fsm;
 static uint8_t s_tx_buf[RF_LINK_MAX_PAYLOAD];
 static uint8_t s_rx_buf[RF_LINK_MAX_PAYLOAD];
 static Watchdog_Handle s_wdt_handle;
+typedef struct
+{
+    uint32_t target_wake_tick;                                                 /* 匹配 next_wake_tick 的发射戳 */
+    int16_t temp_centi_c;                                                      /* 预采样温度（0.01 C） */
+    bool valid;                                                                /* 缓存有效标志 */
+} sensor_pre_sample_t;
+
+static sensor_pre_sample_t s_pre_sample;
 static bool s_nvs_ready;
 static bool s_nvs_dirty;
 static nv_store_binding_t s_pending_nv_bind;
@@ -677,13 +686,23 @@ static void sensor_handle_sample_and_tx(const sensor_fsm_action_t *action,
 
     if (action->need_sample)
     {
-        if (ntc_read(&temp_i32) == NTC_OK)
+        if (s_pre_sample.valid &&
+            (s_pre_sample.target_wake_tick == s_fsm.next_wake_tick))
         {
-            temp_i16 = sensor_clamp_temp_i16(temp_i32);
+            temp_i16 = s_pre_sample.temp_centi_c;
+            s_pre_sample.valid = false;
         }
         else
         {
-            temp_i16 = CTM_SENSOR_TEMP_FAULT_SENTINEL;
+            s_pre_sample.valid = false;
+            if (ntc_read(&temp_i32) == NTC_OK)
+            {
+                temp_i16 = sensor_clamp_temp_i16(temp_i32);
+            }
+            else
+            {
+                temp_i16 = CTM_SENSOR_TEMP_FAULT_SENTINEL;
+            }
         }
         (void)sensor_fsm_set_measurement(&s_fsm,
                                          temp_i16,
@@ -698,6 +717,7 @@ static void sensor_handle_sample_and_tx(const sensor_fsm_action_t *action,
     }
     else
     {
+        s_pre_sample.valid = false;
         if (action->tx_len != PROTO_S_DATA_LEN)
         {
             sensor_fsm_on_tx_timeout(&s_fsm, rf_link_get_rat_time());
@@ -752,12 +772,13 @@ static void sensor_handle_sample_and_tx(const sensor_fsm_action_t *action,
         sensor_log_flush(snprintf(
             s_uart_buf,
             sizeof(s_uart_buf),
-            "[SEN] %s_OK seq=%u t=%d mv=%lu err=%d rssi=%d rj=%u\r\n",
+            "[SEN] %s_OK seq=%u t=%d mv=%lu err=%d d=%ld rssi=%d rj=%u\r\n",
             is_l2 ? "L2" : "L1",
             (unsigned int)tx_seq,
             (int)temp_i16,
             (unsigned long)(supply_uv / 1000U),
             (int)ack.phase_err_ticks,
+            (long)s_fsm.drift_ticks_per_cycle,
             (int)rssi_dbm,
             ack.rejoin_req ? 1U : 0U));
     }
@@ -781,6 +802,47 @@ static void sensor_handle_sample_and_tx(const sensor_fsm_action_t *action,
     (void)supply_uv;
     (void)rssi_dbm;
 #endif
+}
+
+/* 稳态发射前提前 7 ms 预采样温度，避免发射时刻 NTC 阻塞破坏时隙对齐。 */
+static void sensor_sleep_until_wake(uint32_t target_wake)
+{
+    int32_t temp_i32 = 0;
+    uint32_t pre_wake;
+    uint32_t pre_uv;
+    bool need_pre;
+
+    s_pre_sample.valid = false;
+    need_pre = s_fsm.binding.valid &&
+               ((s_fsm.state == SENSOR_FSM_STEADY_L1) ||
+                ((s_fsm.state == SENSOR_FSM_RETRY_L2) &&
+                 (!s_fsm.has_cached_sample))) &&
+               (target_wake == s_fsm.next_wake_tick);
+    if (!need_pre)
+    {
+        sensor_wait_until_rat(target_wake);
+        return;
+    }
+
+    pre_wake = target_wake - SENSOR_PRE_SAMPLE_LEAD_TICKS;
+    sensor_wait_until_rat(pre_wake);
+    sensor_wdt_feed();
+    pre_uv = sensor_read_power_uv_or_zero();
+    if (pre_uv >= s_fsm.cfg.steady_min_uv)
+    {
+        if (ntc_read(&temp_i32) == NTC_OK)
+        {
+            s_pre_sample.temp_centi_c = sensor_clamp_temp_i16(temp_i32);
+        }
+        else
+        {
+            s_pre_sample.temp_centi_c = CTM_SENSOR_TEMP_FAULT_SENTINEL;
+        }
+        s_pre_sample.target_wake_tick = target_wake;
+        s_pre_sample.valid = true;
+    }
+
+    sensor_wait_until_rat(target_wake);
 }
 
 void sensor_task_run(void)
@@ -808,6 +870,7 @@ void sensor_task_run(void)
     rf_link_yield();
     s_nvs_ready = nv_store_init();
     s_nvs_dirty = false;
+    s_pre_sample.valid = false;
 
     sensor_fsm_config_init(&cfg, CTM_SENSOR_ID);
     cfg.vin_min_uv = CTM_SENSOR_COLD_MIN_UV;
@@ -853,7 +916,7 @@ void sensor_task_run(void)
         switch (action.type)
         {
             case SENSOR_ACT_SLEEP:
-                sensor_wait_until_rat(action.wake_rat_tick);
+                sensor_sleep_until_wake(action.wake_rat_tick);
                 break;
 
             case SENSOR_ACT_SNIFF_BCN:

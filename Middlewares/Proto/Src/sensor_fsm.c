@@ -15,6 +15,21 @@ static uint32_t apply_phase_offset(uint32_t tick, int32_t phase_err)
     return tick + (0U - (uint32_t)phase_err);
 }
 
+/* 计算第 attempt 次（1..2）L2 重传唤醒戳，叠加对应比例频偏前馈。 */
+static uint32_t calc_l2_retry_wake_tick(const sensor_fsm_t *fsm,
+                                        uint8_t attempt)
+{
+    int32_t l2_drift;
+    uint32_t l2_sf_start;
+
+    l2_drift = (fsm->drift_ticks_per_cycle * (int32_t)attempt) /
+               (int32_t)PROTO_SUPERFRAMES_PER_CYCLE;
+    l2_sf_start = fsm->nominal_l1_sf_anchor_tick +
+                  ((uint32_t)attempt * SENSOR_SUPERFRAME_TICKS);
+    l2_sf_start = apply_phase_offset(l2_sf_start, l2_drift);
+    return l2_sf_start + SENSOR_L2_TX_OFFSET_TICKS;
+}
+
 /* 清除最强候选信标及其年龄追踪状态。 */
 static void clear_best_bcn(sensor_fsm_t *fsm)
 {
@@ -152,6 +167,7 @@ bool sensor_fsm_restore_binding(sensor_fsm_t *fsm,
     fsm->recharge_pending = false;
     fsm->rejoin_pending = false;
     clear_best_bcn(fsm);
+    fsm->phase_locked = false;
     fsm->drift_ticks_per_cycle = 0;
     fsm->nominal_l1_sf_anchor_tick = now_rat_tick - SENSOR_L1_TX_OFFSET_TICKS;
     fsm->next_wake_tick = now_rat_tick;
@@ -392,6 +408,8 @@ bool sensor_fsm_step(sensor_fsm_t *fsm,
     {
         if (!fsm->binding.valid)
         {
+            fsm->phase_locked = false;
+            fsm->drift_ticks_per_cycle = 0;
             fsm->state = SENSOR_FSM_CHARGE_WAIT;
             fsm->next_wake_tick = now_rat_tick;
             action->type = SENSOR_ACT_SLEEP;
@@ -423,6 +441,7 @@ bool sensor_fsm_step(sensor_fsm_t *fsm,
             fsm->state = SENSOR_FSM_STEADY_L1;
             fsm->l2_retry_attempt = 0U;
             fsm->has_cached_sample = false;
+            fsm->phase_locked = false;
             action->type = SENSOR_ACT_SLEEP;
             action->wake_rat_tick = fsm->next_wake_tick;
             return true;
@@ -580,6 +599,7 @@ bool sensor_fsm_on_join_rsp(sensor_fsm_t *fsm,
     fsm->recharge_pending = false;
     fsm->rejoin_pending = false;
     clear_best_bcn(fsm);
+    fsm->phase_locked = false;
     fsm->drift_ticks_per_cycle = 0;
     fsm->has_cached_sample = false;
     fsm->state = SENSOR_FSM_STEADY_L1;
@@ -635,8 +655,10 @@ bool sensor_fsm_on_s_ack(sensor_fsm_t *fsm,
                          uint32_t now_rat_tick)
 {
     int32_t err;
+    int32_t err_for_drift;
     int32_t new_drift;
     uint32_t next_anchor;
+    bool is_saturated;
 
     if ((fsm == NULL) || (ack == NULL) || (!fsm->binding.valid))
     {
@@ -661,17 +683,40 @@ bool sensor_fsm_on_s_ack(sensor_fsm_t *fsm,
         fsm->rejoin_pending = true;
         clear_best_bcn(fsm);
         fsm->has_cached_sample = false;
+        fsm->phase_locked = false;
+        fsm->drift_ticks_per_cycle = 0;
         fsm->state = SENSOR_FSM_CHARGE_WAIT;
         fsm->next_wake_tick = now_rat_tick + SENSOR_RECHARGE_SLEEP_TICKS;
         return true;
     }
 
-    /* 仅在小相偏区间更新频偏估计，忽略饱和跳变以避免积分项污染。 */
     err = (int32_t)ack->phase_err_ticks;
-    if ((err >= -SENSOR_DRIFT_UPDATE_MAX_ERR) &&
-        (err <= SENSOR_DRIFT_UPDATE_MAX_ERR))
+    is_saturated = (ack->phase_err_ticks == INT16_MIN) ||
+                   (ack->phase_err_ticks == INT16_MAX);
+    if (is_saturated)
     {
-        new_drift = fsm->drift_ticks_per_cycle + (err / 2);
+        /* 饱和相偏不代表真实频偏步长，冻结积分并要求重新暖启动。 */
+        fsm->phase_locked = false;
+    }
+    else if (!fsm->phase_locked)
+    {
+        /* 冷启动或失锁后首帧仅做比例对齐，不将静态初相偏计入频偏积分。 */
+        fsm->phase_locked = true;
+    }
+    else
+    {
+        /* 对非饱和相偏限幅积分，防止大频偏超出阈值时闭环死锁。 */
+        err_for_drift = err;
+        if (err_for_drift > SENSOR_DRIFT_UPDATE_MAX_ERR)
+        {
+            err_for_drift = SENSOR_DRIFT_UPDATE_MAX_ERR;
+        }
+        else if (err_for_drift < -SENSOR_DRIFT_UPDATE_MAX_ERR)
+        {
+            err_for_drift = -SENSOR_DRIFT_UPDATE_MAX_ERR;
+        }
+
+        new_drift = fsm->drift_ticks_per_cycle + (err_for_drift / 2);
         if (new_drift > SENSOR_DRIFT_CLAMP_TICKS)
         {
             new_drift = SENSOR_DRIFT_CLAMP_TICKS;
@@ -719,25 +764,24 @@ void sensor_fsm_on_tx_timeout(sensor_fsm_t *fsm, uint32_t now_rat_tick)
         /* 保留当前 seq12 与缓存采样值，转入 +1 超帧 L2 局部重传。 */
         fsm->state = SENSOR_FSM_RETRY_L2;
         fsm->l2_retry_attempt = 1U;
-        fsm->next_wake_tick = fsm->nominal_l1_sf_anchor_tick +
-                              SENSOR_SUPERFRAME_TICKS +
-                              SENSOR_L2_TX_OFFSET_TICKS;
+        fsm->next_wake_tick = calc_l2_retry_wake_tick(fsm,
+                                                      fsm->l2_retry_attempt);
     }
     else if (fsm->state == SENSOR_FSM_RETRY_L2)
     {
         if (fsm->l2_retry_attempt < PROTO_L2_MAX_ATTEMPTS)
         {
             fsm->l2_retry_attempt++;
-            fsm->next_wake_tick = fsm->nominal_l1_sf_anchor_tick +
-                                  ((uint32_t)fsm->l2_retry_attempt *
-                                   SENSOR_SUPERFRAME_TICKS) +
-                                  SENSOR_L2_TX_OFFSET_TICKS;
+            fsm->next_wake_tick = calc_l2_retry_wake_tick(
+                fsm,
+                fsm->l2_retry_attempt);
         }
         else
         {
             fsm->missed_rounds++;
             fsm->l2_retry_attempt = 0U;
             fsm->has_cached_sample = false;
+            fsm->phase_locked = false;
             fsm->seq12 = (uint16_t)((fsm->seq12 + 1U) & PROTO_SEQ12_MASK);
 
             if (fsm->missed_rounds >= fsm->cfg.max_missed_rounds)
@@ -745,6 +789,7 @@ void sensor_fsm_on_tx_timeout(sensor_fsm_t *fsm, uint32_t now_rat_tick)
                 fsm->binding.valid = false;
                 fsm->rejoin_pending = true;
                 clear_best_bcn(fsm);
+                fsm->drift_ticks_per_cycle = 0;
                 fsm->state = SENSOR_FSM_CHARGE_WAIT;
                 fsm->next_wake_tick = now_rat_tick;
             }

@@ -53,6 +53,7 @@ static void test_init_and_restore_validation(void)
 
     cfg.steady_min_uv = SENSOR_STEADY_MIN_UV;
     check(sensor_fsm_init(&fsm, &cfg, 5000U), "init succeeds");
+    check(!fsm.phase_locked, "init clears phase_locked");
     check(sensor_fsm_get_state(&fsm) == SENSOR_FSM_CHARGE_WAIT,
           "init starts in CHARGE_WAIT");
     check(sensor_fsm_get_state(NULL) == SENSOR_FSM_CHARGE_WAIT,
@@ -109,6 +110,7 @@ static void test_init_and_restore_validation(void)
           "restore sets anchor tick");
     check(fsm.next_wake_tick == 10000U,
           "restore sets next_wake_tick");
+    check(!fsm.phase_locked, "restore clears phase_locked");
 }
 
 static void test_scenario1_power_gating(void)
@@ -345,6 +347,7 @@ static void test_scenario2b_multi_relay_select_and_join(void)
           "s2b anchor aligned with negative phase_err");
     check(fsm.next_wake_tick == expected_wake,
           "s2b next_wake_tick aligned to L1 offset");
+    check(!fsm.phase_locked, "s2b join clears phase_locked");
 }
 
 static void enter_joining_single_bcn(sensor_fsm_t *fsm,
@@ -1250,6 +1253,7 @@ static void test_regression_restore_and_missing_sample(void)
     fsm.best_bcn_age_ms = 9000U;
     fsm.best_bcn_last_tick = 1111U;
     fsm.rejoin_pending = true;
+    fsm.phase_locked = true;
 
     (void)memset(&binding, 0, sizeof(binding));
     binding.area_id = 1U;
@@ -1265,6 +1269,7 @@ static void test_regression_restore_and_missing_sample(void)
     check(fsm.best_bcn_age_ms == 0U && fsm.best_bcn_last_tick == 0U,
           "reg restore clears best_bcn age state");
     check(!fsm.rejoin_pending, "reg restore clears rejoin_pending");
+    check(!fsm.phase_locked, "reg restore clears phase_locked");
 
     /* L1 未写入采样即超时进入 RETRY_L2 时，need_sample 必须为 true。 */
     check(sensor_fsm_step(&fsm, now, 3500000U, &act), "reg miss_s l1 step");
@@ -1342,6 +1347,305 @@ static void test_regression_option_a_vdds_thresholds(void)
           "optA 2.849999 V preserves 30 s cadence");
 }
 
+static void test_regression_pi_warmstart_and_high_drift(void)
+{
+    sensor_fsm_t fsm;
+    sensor_fsm_action_t act;
+    proto_s_ack_t ack;
+    uint32_t sensor_now;
+    uint32_t prev_sensor_wake;
+    int64_t relay_now;
+    int64_t relay_expected;
+    int64_t raw_err;
+    int64_t drift_per_cycle;
+    uint32_t round_idx;
+
+    /* 子项 A：复现第 3 轮实板 -105 ppm、初偏 +13669 且每 3 轮走 L2 #1。 */
+    sensor_now = 1000000U;
+    drift_per_cycle = -12600;
+    restore_helper(&fsm, 0x7101U, 1U, 2U, sensor_now);
+    prev_sensor_wake = sensor_now;
+    relay_now = 13669;
+    relay_expected = 0;
+
+    check(sensor_fsm_step(&fsm, sensor_now, 3600000U, &act), "piA r0 step");
+    check(sensor_fsm_set_measurement(&fsm, 2500, 5000U), "piA r0 sample");
+    (void)memset(&ack, 0, sizeof(ack));
+    ack.slot_id = 2U;
+    ack.echo_seq_low = (uint8_t)(fsm.seq12 & 0xFFU);
+    ack.phase_err_ticks = proto_clamp_phase_err_ticks((int32_t)relay_now);
+    check(sensor_fsm_on_s_ack(&fsm, &ack, sensor_now + 4000U), "piA r0 ACK");
+    check(fsm.drift_ticks_per_cycle == 0, "piA r0 keeps drift at 0");
+    check(fsm.phase_locked, "piA r0 sets phase_locked");
+
+    for (round_idx = 1U; round_idx <= 12U; round_idx++)
+    {
+        uint32_t delta_s;
+
+        sensor_now = fsm.next_wake_tick;
+        delta_s = TIME_ELAPSED(sensor_now, prev_sensor_wake);
+        prev_sensor_wake = sensor_now;
+        relay_now += (int64_t)delta_s +
+                     (((int64_t)delta_s * drift_per_cycle) /
+                      (int64_t)SENSOR_CYCLE_TICKS);
+        relay_expected += (int64_t)SENSOR_CYCLE_TICKS;
+
+        check(sensor_fsm_step(&fsm, sensor_now, 3600000U, &act),
+              "piA L1 step");
+        check(sensor_fsm_set_measurement(&fsm, 2500, 5000U),
+              "piA L1 sample");
+
+        if ((round_idx % 3U) == 0U)
+        {
+            sensor_fsm_on_tx_timeout(&fsm, sensor_now);
+            sensor_now = fsm.next_wake_tick;
+            delta_s = TIME_ELAPSED(sensor_now, prev_sensor_wake);
+            prev_sensor_wake = sensor_now;
+            relay_now += (int64_t)delta_s +
+                         (((int64_t)delta_s * drift_per_cycle) /
+                          (int64_t)SENSOR_CYCLE_TICKS);
+            raw_err = relay_now -
+                      (relay_expected + (int64_t)SENSOR_SUPERFRAME_TICKS +
+                       ((int64_t)SENSOR_L2_TX_OFFSET_TICKS -
+                        (int64_t)SENSOR_L1_TX_OFFSET_TICKS));
+
+            check(sensor_fsm_step(&fsm, sensor_now, 3600000U, &act),
+                  "piA L2 #1 step");
+            check(!act.need_sample, "piA L2 #1 reuses cached sample");
+        }
+        else
+        {
+            raw_err = relay_now - relay_expected;
+        }
+
+        if (round_idx >= 5U)
+        {
+            check(abs_i64(raw_err) <= 2000, "piA R5..R12 |raw_err| <= 2000");
+        }
+
+        ack.echo_seq_low = (uint8_t)(fsm.seq12 & 0xFFU);
+        ack.phase_err_ticks = proto_clamp_phase_err_ticks((int32_t)raw_err);
+        check(sensor_fsm_on_s_ack(&fsm, &ack, sensor_now + 4000U),
+              "piA ACK");
+    }
+
+    check(abs_i64(raw_err) <= 200, "piA R12 |raw_err| <= 200");
+    check((fsm.drift_ticks_per_cycle >= -12700) &&
+          (fsm.drift_ticks_per_cycle <= -12500),
+          "piA R12 drift converged near -12600");
+
+    /* 子项 B：-180 ppm (-21600 ticks/30s) 超过单步更新阈值仍可限幅收敛。 */
+    sensor_now = 2000000U;
+    drift_per_cycle = -21600;
+    restore_helper(&fsm, 0x7102U, 1U, 2U, sensor_now);
+    prev_sensor_wake = sensor_now;
+    relay_now = 15000;
+    relay_expected = 0;
+
+    check(sensor_fsm_step(&fsm, sensor_now, 3600000U, &act), "piB r0 step");
+    ack.slot_id = 2U;
+    ack.echo_seq_low = (uint8_t)(fsm.seq12 & 0xFFU);
+    ack.phase_err_ticks = proto_clamp_phase_err_ticks((int32_t)relay_now);
+    check(sensor_fsm_on_s_ack(&fsm, &ack, sensor_now + 4000U), "piB r0 ACK");
+    check(fsm.drift_ticks_per_cycle == 0, "piB r0 keeps drift at 0");
+
+    for (round_idx = 1U; round_idx <= 8U; round_idx++)
+    {
+        uint32_t delta_s;
+
+        sensor_now = fsm.next_wake_tick;
+        delta_s = TIME_ELAPSED(sensor_now, prev_sensor_wake);
+        prev_sensor_wake = sensor_now;
+        relay_now += (int64_t)delta_s + drift_per_cycle;
+        relay_expected += (int64_t)SENSOR_CYCLE_TICKS;
+        raw_err = relay_now - relay_expected;
+
+        check(sensor_fsm_step(&fsm, sensor_now, 3600000U, &act),
+              "piB round step");
+        ack.echo_seq_low = (uint8_t)(fsm.seq12 & 0xFFU);
+        ack.phase_err_ticks = proto_clamp_phase_err_ticks((int32_t)raw_err);
+        check(sensor_fsm_on_s_ack(&fsm, &ack, sensor_now + 4000U),
+              "piB round ACK");
+        if (round_idx == 1U)
+        {
+            check(fsm.drift_ticks_per_cycle == -8000,
+                  "piB R1 clamps drift step to -8000");
+        }
+    }
+
+    check(abs_i64(raw_err) <= 500, "piB converged |raw_err| <= 500");
+    check((fsm.drift_ticks_per_cycle >= -22100) &&
+          (fsm.drift_ticks_per_cycle <= -21100),
+          "piB drift converged near -21600");
+
+    /* 子项 C：+200 ppm 可达 +24000，且 +-250 ppm 永不超过 +-24000 限幅。 */
+    check(SENSOR_DRIFT_CLAMP_TICKS == 24000, "piC drift clamp is 24000");
+    sensor_now = 3000000U;
+    restore_helper(&fsm, 0x7103U, 1U, 2U, sensor_now);
+    ack.slot_id = 2U;
+    ack.echo_seq_low = (uint8_t)(fsm.seq12 & 0xFFU);
+    ack.phase_err_ticks = 0;
+    check(sensor_fsm_on_s_ack(&fsm, &ack, sensor_now + 4000U), "piC warmup");
+
+    for (round_idx = 0U; round_idx < 6U; round_idx++)
+    {
+        ack.echo_seq_low = (uint8_t)(fsm.seq12 & 0xFFU);
+        ack.phase_err_ticks = 24000;
+        check(sensor_fsm_on_s_ack(&fsm, &ack, fsm.next_wake_tick + 4000U),
+              "piC +200 ppm step");
+    }
+    check(fsm.drift_ticks_per_cycle == 24000,
+          "piC reaches +24000 clamp");
+
+    ack.echo_seq_low = (uint8_t)(fsm.seq12 & 0xFFU);
+    ack.phase_err_ticks = 30000;
+    check(sensor_fsm_on_s_ack(&fsm, &ack, fsm.next_wake_tick + 4000U),
+          "piC +250 ppm step");
+    check(fsm.drift_ticks_per_cycle == SENSOR_DRIFT_CLAMP_TICKS,
+          "piC clamps at +SENSOR_DRIFT_CLAMP_TICKS");
+
+    fsm.drift_ticks_per_cycle = -22000;
+    ack.echo_seq_low = (uint8_t)(fsm.seq12 & 0xFFU);
+    ack.phase_err_ticks = -30000;
+    check(sensor_fsm_on_s_ack(&fsm, &ack, fsm.next_wake_tick + 4000U),
+          "piC -250 ppm step");
+    check(fsm.drift_ticks_per_cycle == -SENSOR_DRIFT_CLAMP_TICKS,
+          "piC clamps at -SENSOR_DRIFT_CLAMP_TICKS");
+}
+
+static void test_regression_l2_drift_feedforward(void)
+{
+    sensor_fsm_t fsm;
+    proto_s_ack_t ack;
+    uint32_t l1_wake = 2000000U;
+    uint32_t orig_anchor;
+    uint32_t expected_l2_1;
+    uint32_t expected_l2_2;
+
+    /* 负频偏 -12000：L2 #1 延后 +400，L2 #2 延后 +800。 */
+    restore_helper(&fsm, 0x7201U, 1U, 2U, l1_wake);
+    orig_anchor = fsm.nominal_l1_sf_anchor_tick;
+    fsm.drift_ticks_per_cycle = -12000;
+
+    sensor_fsm_on_tx_timeout(&fsm, l1_wake);
+    expected_l2_1 = orig_anchor + SENSOR_SUPERFRAME_TICKS + 400U +
+                    SENSOR_L2_TX_OFFSET_TICKS;
+    check(fsm.next_wake_tick == expected_l2_1,
+          "l2ff neg L2 #1 wake +400");
+
+    sensor_fsm_on_tx_timeout(&fsm, expected_l2_1);
+    expected_l2_2 = orig_anchor + (2U * SENSOR_SUPERFRAME_TICKS) + 800U +
+                    SENSOR_L2_TX_OFFSET_TICKS;
+    check(fsm.next_wake_tick == expected_l2_2,
+          "l2ff neg L2 #2 wake +800");
+
+    /* 正频偏 +18000：L2 #1 提前 -600，L2 #2 提前 -1200，次轮 L1 精确推进。 */
+    restore_helper(&fsm, 0x7202U, 1U, 2U, l1_wake);
+    orig_anchor = fsm.nominal_l1_sf_anchor_tick;
+    fsm.drift_ticks_per_cycle = 18000;
+    fsm.phase_locked = true;
+
+    sensor_fsm_on_tx_timeout(&fsm, l1_wake);
+    expected_l2_1 = orig_anchor + SENSOR_SUPERFRAME_TICKS - 600U +
+                    SENSOR_L2_TX_OFFSET_TICKS;
+    check(fsm.next_wake_tick == expected_l2_1,
+          "l2ff pos L2 #1 wake -600");
+
+    sensor_fsm_on_tx_timeout(&fsm, expected_l2_1);
+    expected_l2_2 = orig_anchor + (2U * SENSOR_SUPERFRAME_TICKS) - 1200U +
+                    SENSOR_L2_TX_OFFSET_TICKS;
+    check(fsm.next_wake_tick == expected_l2_2,
+          "l2ff pos L2 #2 wake -1200");
+
+    (void)memset(&ack, 0, sizeof(ack));
+    ack.slot_id = 2U;
+    ack.echo_seq_low = (uint8_t)(fsm.seq12 & 0xFFU);
+    ack.phase_err_ticks = 0;
+    check(sensor_fsm_on_s_ack(&fsm, &ack, expected_l2_2 + 4000U),
+          "l2ff pos L2 #2 ACK");
+    check(fsm.next_wake_tick ==
+          (orig_anchor + SENSOR_CYCLE_TICKS - 18000U +
+           SENSOR_L1_TX_OFFSET_TICKS),
+          "l2ff pos next L1 aligned with -18000 drift");
+    check(fsm.drift_ticks_per_cycle == 18000,
+          "l2ff pos drift preserved");
+}
+
+static void test_regression_saturated_and_miss_phase_lock(void)
+{
+    sensor_fsm_t fsm;
+    sensor_fsm_action_t act;
+    proto_s_ack_t ack;
+    uint32_t now = 4000000U;
+
+    restore_helper(&fsm, 0x7301U, 1U, 2U, now);
+    fsm.drift_ticks_per_cycle = -6000;
+    fsm.phase_locked = true;
+
+    /* 注入 INT16_MAX：保持 drift 并清 phase_locked，恢复首帧不污染积分。 */
+    (void)memset(&ack, 0, sizeof(ack));
+    ack.slot_id = 2U;
+    ack.echo_seq_low = (uint8_t)(fsm.seq12 & 0xFFU);
+    ack.phase_err_ticks = INT16_MAX;
+    check(sensor_fsm_on_s_ack(&fsm, &ack, now + 4000U),
+          "satmax ACK accepted");
+    check(fsm.drift_ticks_per_cycle == -6000,
+          "satmax preserves drift");
+    check(!fsm.phase_locked, "satmax clears phase_locked");
+
+    ack.echo_seq_low = (uint8_t)(fsm.seq12 & 0xFFU);
+    ack.phase_err_ticks = 7000;
+    check(sensor_fsm_on_s_ack(&fsm, &ack, fsm.next_wake_tick + 4000U),
+          "satmax recovery ACK");
+    check(fsm.drift_ticks_per_cycle == -6000,
+          "satmax recovery frame does not pollute drift");
+    check(fsm.phase_locked, "satmax recovery restores phase_locked");
+
+    /* 注入 INT16_MIN：保持 drift 并清 phase_locked，恢复首帧不污染积分。 */
+    ack.echo_seq_low = (uint8_t)(fsm.seq12 & 0xFFU);
+    ack.phase_err_ticks = INT16_MIN;
+    check(sensor_fsm_on_s_ack(&fsm, &ack, fsm.next_wake_tick + 4000U),
+          "satmin ACK accepted");
+    check(fsm.drift_ticks_per_cycle == -6000,
+          "satmin preserves drift");
+    check(!fsm.phase_locked, "satmin clears phase_locked");
+
+    ack.echo_seq_low = (uint8_t)(fsm.seq12 & 0xFFU);
+    ack.phase_err_ticks = 7000;
+    check(sensor_fsm_on_s_ack(&fsm, &ack, fsm.next_wake_tick + 4000U),
+          "satmin recovery ACK");
+    check(fsm.drift_ticks_per_cycle == -6000,
+          "satmin recovery frame does not pollute drift");
+    check(fsm.phase_locked, "satmin recovery restores phase_locked");
+
+    /* 完整失联 1 轮（L1 + L2#1 + L2#2）：保留 drift 并清 phase_locked。 */
+    now = fsm.next_wake_tick;
+    sensor_fsm_on_tx_timeout(&fsm, now);
+    now = fsm.next_wake_tick;
+    sensor_fsm_on_tx_timeout(&fsm, now);
+    now = fsm.next_wake_tick;
+    sensor_fsm_on_tx_timeout(&fsm, now);
+    check(fsm.missed_rounds == 1U, "miss1 sets missed_rounds == 1");
+    check(fsm.drift_ticks_per_cycle == -6000, "miss1 preserves drift");
+    check(!fsm.phase_locked, "miss1 clears phase_locked");
+
+    ack.echo_seq_low = (uint8_t)(fsm.seq12 & 0xFFU);
+    ack.phase_err_ticks = 7000;
+    check(sensor_fsm_on_s_ack(&fsm, &ack, fsm.next_wake_tick + 4000U),
+          "miss1 recovery ACK");
+    check(fsm.drift_ticks_per_cycle == -6000,
+          "miss1 recovery frame does not pollute drift");
+    check(fsm.phase_locked, "miss1 recovery restores phase_locked");
+
+    /* 稳态欠压跳过：保留 drift 并清 phase_locked。 */
+    now = fsm.next_wake_tick;
+    check(sensor_fsm_step(&fsm, now, SENSOR_STEADY_MIN_UV - 1U, &act),
+          "brownout lock step");
+    check(act.type == SENSOR_ACT_SLEEP, "brownout lock sleeps");
+    check(fsm.drift_ticks_per_cycle == -6000, "brownout preserves drift");
+    check(!fsm.phase_locked, "brownout clears phase_locked");
+}
+
 int main(void)
 {
     test_init_and_restore_validation();
@@ -1359,6 +1663,9 @@ int main(void)
     test_regression_boundary_straddling_beacon();
     test_regression_restore_and_missing_sample();
     test_regression_option_a_vdds_thresholds();
+    test_regression_pi_warmstart_and_high_drift();
+    test_regression_l2_drift_feedforward();
+    test_regression_saturated_and_miss_phase_lock();
 
     printf("sensor_fsm_test: PASS\n");
     return EXIT_SUCCESS;
