@@ -168,6 +168,19 @@ $SyncRatRtcExe = Join-Path $HostBinDir "ctm_sync_rat_rtc_test.exe"
 ))
 [void](Invoke-Checked -Label "Run sync_rat_rtc_test" -FilePath $SyncRatRtcExe -Arguments @())
 
+$BypassDedupFsmExe = Join-Path $HostBinDir "ctm_bypass_dedup_fsm_test.exe"
+[void](Invoke-Checked -Label "Build bypass_dedup_fsm_test" -FilePath $GccExe -Arguments (
+    $GccCommonFlags + @(
+        "-I", (Join-Path $RepoRoot "Core\Inc"),
+        "-I", (Join-Path $RepoRoot "Middlewares\Relay\Inc"),
+        (Join-Path $RepoRoot "tests\bypass_dedup_fsm_test.c"),
+        (Join-Path $RepoRoot "Middlewares\Relay\Src\bypass_dedup_fsm.c"),
+        (Join-Path $RepoRoot "Core\Src\proto_v3.c"),
+        "-o", $BypassDedupFsmExe
+    )
+))
+[void](Invoke-Checked -Label "Run bypass_dedup_fsm_test" -FilePath $BypassDedupFsmExe -Arguments @())
+
 # 3. TI armcl 18.12.5.LTS Cortex-M3 cross-compile check (zero warnings)
 $ArmSources = @()
 foreach ($dir in @("Core\Src", "Driver\Src", "Tasks\Src", "Middlewares\Proto\Src", "Middlewares\Relay\Src")) {
