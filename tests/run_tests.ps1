@@ -194,6 +194,25 @@ $SchedCutoverExe = Join-Path $HostBinDir "ctm_sched_cutover_test.exe"
 ))
 [void](Invoke-Checked -Label "Run sched_cutover_test" -FilePath $SchedCutoverExe -Arguments @())
 
+$ChainSimExe = Join-Path $HostBinDir "ctm_chain_sim_test.exe"
+[void](Invoke-Checked -Label "Build chain_sim_test" -FilePath $GccExe -Arguments (
+    $GccCommonFlags + @(
+        "-I", (Join-Path $RepoRoot "Core\Inc"),
+        "-I", (Join-Path $RepoRoot "Middlewares\Proto\Inc"),
+        "-I", (Join-Path $RepoRoot "Middlewares\Relay\Inc"),
+        (Join-Path $RepoRoot "tests\chain_sim_test.c"),
+        (Join-Path $RepoRoot "Middlewares\Relay\Src\intra_area_mgr.c"),
+        (Join-Path $RepoRoot "Middlewares\Relay\Src\agg_queue_arbiter.c"),
+        (Join-Path $RepoRoot "Middlewares\Relay\Src\sync_rat_rtc.c"),
+        (Join-Path $RepoRoot "Middlewares\Relay\Src\bypass_dedup_fsm.c"),
+        (Join-Path $RepoRoot "Middlewares\Relay\Src\sched_cutover.c"),
+        (Join-Path $RepoRoot "Middlewares\Proto\Src\sensor_fsm.c"),
+        (Join-Path $RepoRoot "Core\Src\proto_v3.c"),
+        "-o", $ChainSimExe
+    )
+))
+[void](Invoke-Checked -Label "Run chain_sim_test" -FilePath $ChainSimExe -Arguments @())
+
 # 3. TI armcl 18.12.5.LTS Cortex-M3 cross-compile check (zero warnings)
 $ArmSources = @()
 foreach ($dir in @("Core\Src", "Driver\Src", "Tasks\Src", "Middlewares\Proto\Src", "Middlewares\Relay\Src")) {
