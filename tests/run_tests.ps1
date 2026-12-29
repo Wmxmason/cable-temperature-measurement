@@ -133,6 +133,20 @@ $SmartrfLrmExe = Join-Path $HostBinDir "ctm_smartrf_lrm_test.exe"
 ))
 [void](Invoke-Checked -Label "Run smartrf_lrm_test" -FilePath $SmartrfLrmExe -Arguments @())
 
+$RtcSubsecincExe = Join-Path $HostBinDir "ctm_rtc_subsecinc_test.exe"
+[void](Invoke-Checked -Label "Build rtc_subsecinc_test" -FilePath $GccExe -Arguments (
+    $GccCommonFlags + @(
+        "-I", (Join-Path $RepoRoot "tests\stubs"),
+        "-I", (Join-Path $RepoRoot "Driver\Inc"),
+        "-I", (Join-Path $RepoRoot "Core\Inc"),
+        "-I", (Join-Path $RepoRoot "Middlewares\Relay\Inc"),
+        (Join-Path $RepoRoot "tests\rtc_subsecinc_test.c"),
+        (Join-Path $RepoRoot "Driver\Src\rtc_subsecinc.c"),
+        "-o", $RtcSubsecincExe
+    )
+))
+[void](Invoke-Checked -Label "Run rtc_subsecinc_test" -FilePath $RtcSubsecincExe -Arguments @())
+
 $NvStoreExe = Join-Path $HostBinDir "ctm_nv_store_test.exe"
 [void](Invoke-Checked -Label "Build nv_store_test" -FilePath $GccExe -Arguments (
     $GccCommonFlags + @(

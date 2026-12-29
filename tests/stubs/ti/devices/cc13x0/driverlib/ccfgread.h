@@ -1,0 +1,13 @@
+#ifndef TEST_TI_DEVICES_CC13X0_DRIVERLIB_CCFGREAD_H
+#define TEST_TI_DEVICES_CC13X0_DRIVERLIB_CCFGREAD_H
+
+#include <stdint.h>
+
+#define CCFGREAD_SCLK_LF_OPTION_XOSC_HF_DLF  0U
+#define CCFGREAD_SCLK_LF_OPTION_EXTERNAL_LF  1U
+#define CCFGREAD_SCLK_LF_OPTION_XOSC_LF      2U
+#define CCFGREAD_SCLK_LF_OPTION_RCOSC_LF     3U
+
+extern uint32_t CCFGRead_SCLK_LF_OPTION(void);
+
+#endif                                                                         /* TEST_TI_DEVICES_CC13X0_DRIVERLIB_CCFGREAD_H */
