@@ -368,7 +368,7 @@ foreach ($uartMode in @(0, 1)) {
     }
 }
 
-foreach ($appMode in @(0, 1)) {
+foreach ($appMode in @(0, 1, 3)) {
     $ArmAppArgs = @(
         "-mv7M3", "--code_state=16", "--float_support=vfplib", "-me"
     )
@@ -392,6 +392,36 @@ foreach ($appMode in @(0, 1)) {
     $appOut = Invoke-Checked -Label "TI armcl Variant Check (CTM_APP_MODE=$appMode)" -FilePath $ArmclExe -Arguments $ArmAppArgs
     if ($appOut -match "(?i)\bwarning\s*#") {
         throw "TI armcl emitted compiler warnings for CTM_APP_MODE=$appMode."
+    }
+}
+
+foreach ($h4Role in @(0, 1)) {
+    foreach ($uartMode in @(0, 1)) {
+        $ArmH4Args = @(
+            "-mv7M3", "--code_state=16", "--float_support=vfplib", "-me"
+        )
+        foreach ($inc in $ArmIncludes) {
+            $ArmH4Args += "--include_path=$inc"
+        }
+        $ArmH4Args += @(
+            "--define=DeviceFamily_CC13X0",
+            "--define=CTM_H4_ROLE=$h4Role",
+            "--define=CTM_ENABLE_UART_LOG=$uartMode",
+            "-g",
+            "--diag_warning=225",
+            "--diag_warning=255",
+            "--diag_wrap=off",
+            "--display_error_number",
+            "--gen_func_subsections=on",
+            "--preproc_with_compile",
+            "--obj_directory=$ArmObjDir",
+            "--cmd_file=$CompilerOpt",
+            (Join-Path $RepoRoot "Tasks\Src\h4_bench_task.c")
+        )
+        $h4Out = Invoke-Checked -Label "TI armcl Variant Check (h4_bench_task.c ROLE=$h4Role UART=$uartMode)" -FilePath $ArmclExe -Arguments $ArmH4Args
+        if ($h4Out -match "(?i)\bwarning\s*#") {
+            throw "TI armcl emitted compiler warnings for h4_bench_task.c ROLE=$h4Role UART=$uartMode."
+        }
     }
 }
 

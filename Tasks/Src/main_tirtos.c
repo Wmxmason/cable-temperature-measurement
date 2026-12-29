@@ -45,7 +45,7 @@
 
 /*
  * 应用模式选择（向后兼容仅定义 CTM_BENCH_MODE 的旧构建脚本）：
- * 0 = 传感器生产任务，1 = H3 最小区域中继桩，2 = 旧版台架任务。
+ * 0 = 传感器生产任务，1 = H3 最小区域中继桩，2 = 旧版台架任务，3 = H4 双板台架。
  */
 #ifndef CTM_APP_MODE
 #ifdef CTM_BENCH_MODE
@@ -59,6 +59,8 @@
 #include "sensor_task.h"
 #elif (CTM_APP_MODE == 1)
 #include "h3_relay_stub_task.h"
+#elif (CTM_APP_MODE == 3)
+#include "h4_bench_task.h"
 #elif (CTM_APP_MODE == 2)
 #ifndef CTM_BENCH_MODE
 #define CTM_BENCH_MODE          0
@@ -79,7 +81,7 @@ extern void *rf_bench_standby_task(void *arg);
 #error "Unsupported CTM_BENCH_MODE (expected 0, 1, 2, or 3)"
 #endif
 #else
-#error "Unsupported CTM_APP_MODE (expected 0, 1, or 2)"
+#error "Unsupported CTM_APP_MODE (expected 0, 1, 2, or 3)"
 #endif
 
 #define CTM_MAIN_TASK_STACK_SIZE 2048U                                         /* 静态主任务栈（字节） */
@@ -96,6 +98,8 @@ static Void main_task_trampoline(UArg arg0, UArg arg1)
     sensor_task_run();
 #elif (CTM_APP_MODE == 1)
     h3_relay_stub_task_run();
+#elif (CTM_APP_MODE == 3)
+    h4_bench_task_run();
 #else
     (void)CTM_LEGACY_TASK(NULL);
 #endif
