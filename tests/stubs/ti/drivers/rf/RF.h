@@ -356,6 +356,58 @@ typedef struct
 
 typedef struct
 {
+    uint16_t commandNo;
+    uint16_t status;
+    rfc_radioOp_t *pNextOp;
+    ratmr_t startTime;
+    struct
+    {
+        unsigned int triggerType:4;
+        unsigned int bEnaCmd:1;
+        unsigned int triggerNo:2;
+        unsigned int pastTrig:1;
+    } startTrigger;
+    struct
+    {
+        unsigned int rule:4;
+        unsigned int nSkip:4;
+    } condition;
+    struct
+    {
+        unsigned int bFsOffIdle:1;
+        unsigned int bFsOffBusy:1;
+    } csFsConf;
+    uint8_t __dummy0;
+    struct
+    {
+        unsigned int bEnaRssi:1;
+        unsigned int bEnaCorr:1;
+        unsigned int operation:1;
+        unsigned int busyOp:1;
+        unsigned int idleOp:1;
+        unsigned int timeoutRes:1;
+    } csConf;
+    int8_t rssiThr;
+    uint8_t numRssiIdle;
+    uint8_t numRssiBusy;
+    uint16_t corrPeriod;
+    struct
+    {
+        unsigned int numCorrInv:4;
+        unsigned int numCorrBusy:4;
+    } corrConfig;
+    struct
+    {
+        unsigned int triggerType:4;
+        unsigned int bEnaCmd:1;
+        unsigned int triggerNo:2;
+        unsigned int pastTrig:1;
+    } csEndTrigger;
+    ratmr_t csEndTime;
+} rfc_CMD_PROP_CS_t;
+
+typedef struct
+{
     uint16_t nRxOk;
     uint16_t nRxNok;
     uint8_t nRxIgnored;
@@ -405,6 +457,7 @@ typedef void (*RF_Callback)(RF_Handle h, RF_CmdHandle ch, RF_EventMask e);
 #define CMD_PROP_TX               0x3801U
 #define CMD_PROP_RX               0x3802U
 #define CMD_PROP_TX_ADV           0x3803U
+#define CMD_PROP_CS               0x3805U
 #define CMD_PROP_RADIO_DIV_SETUP  0x3807U
 #define CMD_PROP_RX_SNIFF         0x3808U
 
@@ -421,6 +474,7 @@ typedef void (*RF_Callback)(RF_Handle h, RF_CmdHandle ch, RF_EventMask e);
 #define COND_ALWAYS               0U
 #define COND_NEVER                1U
 #define COND_STOP_ON_FALSE        2U
+#define COND_STOP_ON_TRUE         3U
 
 #define DONE_OK                   0x0400U
 #define DONE_TIMEOUT              0x0403U
@@ -440,6 +494,7 @@ RF_Handle RF_open(RF_Object *pObj,
                   RF_Mode *pRfMode,
                   RF_RadioSetup *pRadioSetup,
                   RF_Params *params);
+void RF_close(RF_Handle h);
 void RF_yield(RF_Handle h);
 RF_EventMask RF_runCmd(RF_Handle h,
                        RF_Op *pOp,

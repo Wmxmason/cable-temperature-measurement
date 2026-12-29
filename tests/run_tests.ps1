@@ -119,6 +119,20 @@ $RfLinkExe = Join-Path $HostBinDir "ctm_rf_link_test.exe"
 ))
 [void](Invoke-Checked -Label "Run rf_link_test" -FilePath $RfLinkExe -Arguments @())
 
+$RfSlotEngineExe = Join-Path $HostBinDir "ctm_rf_slot_engine_test.exe"
+[void](Invoke-Checked -Label "Build rf_slot_engine_test" -FilePath $GccExe -Arguments (
+    $GccCommonFlags + @(
+        "-I", (Join-Path $RepoRoot "tests\stubs"),
+        "-I", (Join-Path $RepoRoot "Bsp\Inc"),
+        "-I", (Join-Path $RepoRoot "Driver\Inc"),
+        "-I", (Join-Path $RepoRoot "Core\Inc"),
+        (Join-Path $RepoRoot "tests\rf_slot_engine_test.c"),
+        (Join-Path $RepoRoot "Driver\Src\rf_slot_engine.c"),
+        "-o", $RfSlotEngineExe
+    )
+))
+[void](Invoke-Checked -Label "Run rf_slot_engine_test" -FilePath $RfSlotEngineExe -Arguments @())
+
 $SmartrfLrmExe = Join-Path $HostBinDir "ctm_smartrf_lrm_test.exe"
 [void](Invoke-Checked -Label "Build smartrf_lrm_test" -FilePath $GccExe -Arguments (
     $GccCommonFlags + @(

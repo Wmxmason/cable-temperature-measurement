@@ -38,4 +38,8 @@
 
 #define END_OVERRIDE                    0xFFFFFFFFU
 
+#define ERROR_NO_SETUP                  0x0807U                                /* Radio setup missing */
+#define ERROR_NO_FS                     0x0808U                                /* Synth not configured */
+#define ERROR_SYNTH_PROG                0x0809U                                /* Synth calibration failed */
+
 #endif                                                                         /* TEST_CC13X0_DRIVERLIB_RF_MAILBOX_H */
