@@ -8,6 +8,7 @@
 #include DeviceFamily_constructPath(driverlib/rf_prop_mailbox.h)
 #include <ti/drivers/rf/RF.h>
 
+#include "proto_v3.h"
 #include "RFQueue.h"
 #include "rf_link.h"
 #include "smartrf_settings.h"
@@ -88,7 +89,7 @@ typedef struct
 
 static mock_queue_state_t g_q;
 static mock_rf_state_t g_rf;
-static uint8_t g_fake_entry_storage[MOCK_QUEUE_CAPACITY][128];
+static uint8_t g_fake_entry_storage[MOCK_QUEUE_CAPACITY][160];
 
 static void mock_reset_rf_commands(void)
 {
@@ -458,10 +459,14 @@ static void test_set_channel_and_yield(void)
 
 static void test_send(void)
 {
-    uint8_t payload[64];
+    uint8_t payload[RF_LINK_MAX_PAYLOAD];
     uint32_t before_calls;
+    uint8_t i;
 
-    memset(payload, 0x5AU, sizeof(payload));
+    for (i = 0U; i < RF_LINK_MAX_PAYLOAD; i++)
+    {
+        payload[i] = (uint8_t)(0x5AU ^ i);
+    }
 
     /* Pre-seed chaining/synth fields to confirm rf_link_send clears them. */
     RF_cmdPropTx.pNextOp = (rfc_radioOp_t *)&RF_cmdFs;
@@ -477,6 +482,12 @@ static void test_send(void)
     assert(g_rf.captured_tx_cond_rule == COND_NEVER);
     assert(g_rf.captured_tx_fs_off == 0U);
 
+    /* Full 91 B AGG_DATA and 100 B RF_LINK_MAX_PAYLOAD send */
+    assert(rf_link_send(payload, PROTO_AGG_MAX_LEN_50K));
+    assert(RF_cmdPropTx.pktLen == PROTO_AGG_MAX_LEN_50K);
+    assert(rf_link_send(payload, RF_LINK_MAX_PAYLOAD));
+    assert(RF_cmdPropTx.pktLen == 100U);
+
     g_rf.next_cmd_status = PROP_ERROR_TXUNF;
     assert(!rf_link_send(payload, RF_LINK_MAX_PAYLOAD));
 
@@ -484,6 +495,7 @@ static void test_send(void)
     assert(!rf_link_send(NULL, 4U));
     assert(!rf_link_send(payload, 0U));
     assert(!rf_link_send(payload, (uint8_t)(RF_LINK_MAX_PAYLOAD + 1U)));
+    assert(!rf_link_send(payload, 101U));
     assert(g_rf.run_cmd_calls == before_calls);
 }
 
@@ -537,7 +549,23 @@ static void test_recv_ts_normal_and_boundaries(void)
     assert(g_rf.captured_rx_poutput != NULL);
     assert(g_q.next_entry_calls == before_next + 1U);
 
-    /* Max length 64 B */
+    /* 91 B V3.0 50k AGG_DATA payload */
+    for (i = 0U; i < PROTO_AGG_MAX_LEN_50K; i++)
+    {
+        g_rf.inject_payload[i] = (uint8_t)(0x20U + i);
+    }
+    g_rf.inject_pkt_len = PROTO_AGG_MAX_LEN_50K;
+    g_rf.inject_rssi = -96;
+    g_rf.inject_rat_tick = 0x87654321U;
+    memset(rx_buf, 0xBB, sizeof(rx_buf));
+    ret = rf_link_recv_ts(rx_buf, PROTO_AGG_MAX_LEN_50K, 50U, &rssi, &ts);
+    assert(ret == (int)PROTO_AGG_MAX_LEN_50K);
+    assert(memcmp(rx_buf, g_rf.inject_payload, PROTO_AGG_MAX_LEN_50K) == 0);
+    assert(rssi == -96);
+    assert(ts == 0x87654321U);
+    assert(rx_buf[PROTO_AGG_MAX_LEN_50K] == 0xBB);
+
+    /* Max length 100 B (RF_LINK_MAX_PAYLOAD) */
     for (i = 0U; i < RF_LINK_MAX_PAYLOAD; i++)
     {
         g_rf.inject_payload[i] = (uint8_t)(0xA0U + (i & 0x3FU));
@@ -752,6 +780,44 @@ static void test_tx_then_rx(void)
     assert(g_rf.captured_tx_pnext == NULL);
     assert(g_rf.captured_tx_cond_rule == COND_NEVER);
 
+    /* TX OK + 91 B and 100 B chained TX -> RX */
+    g_rf.inject_rx_on_run = true;
+    g_rf.inject_entry_status = DATA_ENTRY_FINISHED;
+    g_rf.inject_pkt_len = PROTO_AGG_MAX_LEN_50K;
+    memset(g_rf.inject_payload, 0x91, PROTO_AGG_MAX_LEN_50K);
+    g_rf.inject_rssi = -88;
+    g_rf.inject_rat_tick = 0x11223344U;
+    g_rf.next_cmd_status = PROP_DONE_OK;
+    g_rf.next_rx_status = PROP_DONE_OK;
+    memset(rx_buf, 0xAA, sizeof(rx_buf));
+    ret = rf_link_tx_then_rx(tx_buf,
+                             PROTO_AGG_MAX_LEN_50K,
+                             rx_buf,
+                             (uint8_t)sizeof(rx_buf),
+                             30U,
+                             &rssi,
+                             &ts);
+    assert(ret == (int)PROTO_AGG_MAX_LEN_50K);
+    assert(RF_cmdPropTx.pktLen == PROTO_AGG_MAX_LEN_50K);
+    assert(memcmp(rx_buf, g_rf.inject_payload, PROTO_AGG_MAX_LEN_50K) == 0);
+    assert(rssi == -88);
+    assert(ts == 0x11223344U);
+
+    g_rf.inject_pkt_len = RF_LINK_MAX_PAYLOAD;
+    memset(g_rf.inject_payload, 0x64, RF_LINK_MAX_PAYLOAD);
+    memset(rx_buf, 0xCC, sizeof(rx_buf));
+    ret = rf_link_tx_then_rx(tx_buf,
+                             RF_LINK_MAX_PAYLOAD,
+                             rx_buf,
+                             RF_LINK_MAX_PAYLOAD,
+                             30U,
+                             &rssi,
+                             &ts);
+    assert(ret == 100);
+    assert(RF_cmdPropTx.pktLen == 100U);
+    assert(memcmp(rx_buf, g_rf.inject_payload, 100U) == 0);
+    assert(rx_buf[100] == 0xCC);
+
     /* TX OK + RX timeout -> 0 */
     g_rf.inject_rx_on_run = false;
     g_rf.next_cmd_status = PROP_DONE_OK;
@@ -877,7 +943,16 @@ static void test_send_long_preamble(void)
     assert(g_rf.captured_tx_adv_bytes[0] == 11U);
     assert(memcmp(&g_rf.captured_tx_adv_bytes[1], bcn, 11U) == 0);
 
-    /* Max 64 B payload at RF_LINK_MAX_PREAMBLE_MS */
+    /* 91 B payload and max 100 B payload at RF_LINK_MAX_PREAMBLE_MS */
+    assert(rf_link_send_long_preamble(full,
+                                      PROTO_AGG_MAX_LEN_50K,
+                                      RF_LINK_LONG_PREAMBLE_MS));
+    assert(g_rf.captured_tx_adv.pktLen == (PROTO_AGG_MAX_LEN_50K + 1U));
+    assert(g_rf.captured_tx_adv_bytes[0] == PROTO_AGG_MAX_LEN_50K);
+    assert(memcmp(&g_rf.captured_tx_adv_bytes[1],
+                  full,
+                  PROTO_AGG_MAX_LEN_50K) == 0);
+
     assert(rf_link_send_long_preamble(full,
                                       RF_LINK_MAX_PAYLOAD,
                                       RF_LINK_MAX_PREAMBLE_MS));

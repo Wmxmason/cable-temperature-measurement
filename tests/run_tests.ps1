@@ -36,6 +36,11 @@ function Invoke-Checked {
 [void](Invoke-Checked -Label "Style Check (80-col trailing comments)" -FilePath $PythonExe -Arguments @(
     (Join-Path $RepoRoot "tests\check_style_80col.py")
 ))
+[void](Invoke-Checked -Label "Style Check (smartrf_settings_lrm)" -FilePath $PythonExe -Arguments @(
+    (Join-Path $RepoRoot "tests\check_style_80col.py"),
+    (Join-Path $RepoRoot "Bsp\Inc\smartrf_settings_lrm.h"),
+    (Join-Path $RepoRoot "Bsp\Src\smartrf_settings_lrm.c")
+))
 
 # 2. Host GCC (-std=c99 -Wall -Wextra -Werror) unit and simulation tests
 $GccCommonFlags = @("-std=c99", "-Wall", "-Wextra", "-Werror")
@@ -113,6 +118,20 @@ $RfLinkExe = Join-Path $HostBinDir "ctm_rf_link_test.exe"
     )
 ))
 [void](Invoke-Checked -Label "Run rf_link_test" -FilePath $RfLinkExe -Arguments @())
+
+$SmartrfLrmExe = Join-Path $HostBinDir "ctm_smartrf_lrm_test.exe"
+[void](Invoke-Checked -Label "Build smartrf_lrm_test" -FilePath $GccExe -Arguments (
+    $GccCommonFlags + @(
+        "-I", (Join-Path $RepoRoot "tests\stubs"),
+        "-I", (Join-Path $RepoRoot "Bsp\Inc"),
+        "-I", (Join-Path $RepoRoot "Driver\Inc"),
+        "-I", (Join-Path $RepoRoot "Core\Inc"),
+        (Join-Path $RepoRoot "tests\smartrf_lrm_test.c"),
+        (Join-Path $RepoRoot "Bsp\Src\smartrf_settings_lrm.c"),
+        "-o", $SmartrfLrmExe
+    )
+))
+[void](Invoke-Checked -Label "Run smartrf_lrm_test" -FilePath $SmartrfLrmExe -Arguments @())
 
 $NvStoreExe = Join-Path $HostBinDir "ctm_nv_store_test.exe"
 [void](Invoke-Checked -Label "Build nv_store_test" -FilePath $GccExe -Arguments (
@@ -214,7 +233,9 @@ $ChainSimExe = Join-Path $HostBinDir "ctm_chain_sim_test.exe"
 [void](Invoke-Checked -Label "Run chain_sim_test" -FilePath $ChainSimExe -Arguments @())
 
 # 3. TI armcl 18.12.5.LTS Cortex-M3 cross-compile check (zero warnings)
-$ArmSources = @()
+$ArmSources = @(
+    (Join-Path $RepoRoot "Bsp\Src\smartrf_settings_lrm.c")
+)
 foreach ($dir in @("Core\Src", "Driver\Src", "Tasks\Src", "Middlewares\Proto\Src", "Middlewares\Relay\Src")) {
     $fullDir = Join-Path $RepoRoot $dir
     if (Test-Path $fullDir) {

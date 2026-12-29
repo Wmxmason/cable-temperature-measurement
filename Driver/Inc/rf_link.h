@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #define RF_LINK_CHANNEL_COUNT           4U                                     /* 0:433.20, 1:433.60, 2:434.00, 3:434.40 MHz */
-#define RF_LINK_MAX_PAYLOAD             64U
+#define RF_LINK_MAX_PAYLOAD             100U                                   /* 覆盖 V3.0 91 B AGG_DATA 最大载荷 */
 #define RF_LINK_RAT_TICKS_PER_MS        4000U                                  /* 4 MHz RAT: 4000 ticks/ms */
 #define RF_LINK_LONG_PREAMBLE_MS        8U                                     /* AREA_BCN 8.00 ms 扩展前导 */
 #define RF_LINK_MAX_PREAMBLE_MS         200U                                   /* 扩展前导时长上限（ms） */
